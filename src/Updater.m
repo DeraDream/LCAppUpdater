@@ -49,6 +49,7 @@ static UITabBar *findBar(UIView *v){
 }
 
 #import "SourcesUI.h"
+#import "TransferCard.h"
 #import "ModulesUI.h"
 @protocol LCUGridRemoval
 -(NSDictionary *)allEntriesByKey;
@@ -75,6 +76,8 @@ static UITabBar *findBar(UIView *v){
     NSMutableArray *queue;
     NSDictionary *running,*transferRow;
     NSURLSessionDownloadTask *download;
+    LCUTransferCard *card;
+    NSUInteger batchTotal;
     NSURL *packageURL;
     NSString *phase,*token,*expectedFolder;
     BOOL inboxPackage,sawPayload,didRescan;
@@ -236,6 +239,10 @@ static UITabBar *findBar(UIView *v){
     }));
 }
 -(void)clearTransfer:(BOOL)stopQueue {
+    if(stopQueue||!queue.count)batchTotal=0;
+    [card.icon.request cancel];
+    [card removeFromSuperview];
+    card=nil;
     [download cancel];
     download=nil;
     token=nil;transferRow=nil;didRescan=NO;handoffDate=nil;reopenAfterStop=NO;
@@ -247,13 +254,25 @@ static UITabBar *findBar(UIView *v){
     sawPayload=NO;
     if(stopQueue)queue=nil;
     nextScan=0;
-    rowHost.row.progress.hidden=YES;
 }
 -(void)startDownload:(NSDictionary *)item {
     NSURL *url=LCUSecureURL(item[@"url"],nil);
-    if(!url){queue=nil;return;}
+    if(!url){queue=nil;batchTotal=0;return;}
     transferRow=@{@"id":item[@"id"],@"version":item[@"version"],@"name":item[@"name"],@"source":item[@"source"],@"url":item[@"url"]};
     running=item;
+    if(!batchTotal)batchTotal=queue.count+1;
+    card=[[LCUTransferCard alloc] initWithFrame:window.rootViewController.view.bounds];
+    [card.action addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
+    card.nameLabel.text=item[@"name"];
+    NSString *version=local[item[@"id"]];
+    card.versionLabel.text=[version isKindOfClass:NSString.class]?[NSString stringWithFormat:@"%@ → %@",version,item[@"version"]]:item[@"version"];
+    for(NSDictionary *r in library[item[@"source"]][@"items"]){
+        if([r[@"id"] isEqual:item[@"id"]]&&[r[@"url"] isEqual:item[@"url"]]){
+            [card.icon loadIcon:r[@"icon"]];break;
+        }
+    }
+    card.lastSample=NSProcessInfo.processInfo.systemUptime;
+    [window.rootViewController.view endEditing:YES];
     phase=@"download";
     deadline=NSProcessInfo.processInfo.systemUptime+1800;
     NSString *ticket=NSUUID.UUID.UUIDString;
@@ -286,6 +305,7 @@ static UITabBar *findBar(UIView *v){
             self->packageURL=saved;
             self->inboxPackage=[saved isEqual:target];
             self->phase=@"ready";
+            [self->card status:@"正在核对版本" detail:@"下载完成，正在检查本地安装状态" button:@"取消安装"];
             self->nextScan=0;
         });
     }];
@@ -307,6 +327,7 @@ static UITabBar *findBar(UIView *v){
         expectedFolder=[[expectedFolder componentsSeparatedByString:@":"] lastObject];
         handoffDate=[NSDate date];
         phase=@"native";
+        [card status:@"正在安装" detail:expectedFolder?[NSString stringWithFormat:@"覆盖更新请选择 %@",expectedFolder]:@"请按 LiveContainer 的提示操作" button:@"安装状态"];
         deadline=now+600;
         [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":packageURL}];
         return;
@@ -325,7 +346,13 @@ static UITabBar *findBar(UIView *v){
     }
     NSString *status=[[js[@"queueStep"] callWithArguments:@[running,NSNull.null,local?:@{},@[],@[],@NO,@NO,@NO]] toString];
     NSString *step=[[js[@"transferStep"] callWithArguments:@[phase,@(finished),@([status isEqual:@"complete"]),@(now>=deadline)]] toString];
-    if([step isEqual:@"complete"])[self clearTransfer:NO];
+    if([step isEqual:@"complete"]){
+        LCUTransferCard *done=card;
+        [done status:@"已安装目标版本" detail:running[@"version"] button:nil];
+        card=nil;
+        [self clearTransfer:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,550*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[done removeFromSuperview];});
+    }
     else if([step isEqual:@"stopped"]){
         BOOL retry=reopenAfterStop;
         [self clearTransfer:YES];
@@ -342,7 +369,7 @@ static UITabBar *findBar(UIView *v){
         [self advanceTransfer:NSProcessInfo.processInfo.systemUptime];
         return;
     }
-    if(!running&&queue.count){queue=nil; [self alert:@"已取消等待中的更新。"];return;}
+    if(!running&&queue.count){batchTotal=0;queue=nil; [self alert:@"已取消等待中的更新。"];return;}
     if(download||[phase isEqual:@"ready"]){[self clearTransfer:YES];[self tick:nil];return;}
     if(running){
         UIAlertController *a=[UIAlertController alertControllerWithTitle:@"安装状态" message:@"若已在原生弹窗中终止安装，可清除等待状态并重新选择更新。正在进行的原生安装不会被取消。" preferredStyle:UIAlertControllerStyleAlert];
@@ -386,7 +413,7 @@ static UITabBar *findBar(UIView *v){
     NSString *step=[[js[@"queueStep"] callWithArguments:@[running?:NSNull.null,queue.firstObject?:NSNull.null,local?:@{},pending?:@[],sources?:@[],@(now>=deadline),@(scanning),@(busy)]] toString];
 
     if([step isEqual:@"stale"]){
-        running=nil;queue=nil;
+        running=nil;queue=nil;batchTotal=0;
         [self alert:@"应用或源信息已变化，队列已停止。请重新选择更新。"];
         return;
     }
@@ -538,6 +565,7 @@ static UITabBar *findBar(UIView *v){
     BOOL source=bar.selectedItem==bar.items.firstObject;
     BOOL apps=bar.selectedItem==bar.items[1];
     if(!source){[sourceGrid removeFromSuperview];nativeSources=NO;}
+    if(!apps)[card removeFromSuperview];
     if(!apps)[rowHost sync:window label:@""];
     if(!source&&!apps){waitingItem=nil;return;}
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
@@ -573,14 +601,12 @@ static UITabBar *findBar(UIView *v){
     [self advance:now];
     if(badgeIDs.count)markApps(window,badgeIDs,badgeKeys,badges);
     NSString *label=[[js[@"rowTitle"] callWithArguments:@[pending?:@[],running?:NSNull.null,@(queue.count)]] toString];
-    rowHost.row.progress.hidden=YES;
-    if(download){
-        int64_t bytes=download.countOfBytesReceived,total=download.countOfBytesExpectedToReceive;
-        label=[[js[@"transferLabel"] callWithArguments:@[running[@"name"]?:@"应用",@(bytes),@(total)]] toString];
-        rowHost.row.progress.hidden=total<=0;
-        rowHost.row.progress.progress=total>0?(float)bytes/total:0;
-    }else if([phase isEqual:@"ready"])label=@"下载完成 · 点击取消";
-    else if(expectedFolder)label=[NSString stringWithFormat:@"覆盖 %@ 请选 %@",running[@"name"],expectedFolder];
+    if(running&&card){
+        UIView *host=window.rootViewController.view;
+        if(card.superview!=host){card.frame=host.bounds;[host addSubview:card];}
+        if(download)[card showTask:download now:now number:batchTotal-queue.count total:batchTotal];
+        label=@"";
+    }
     [rowHost sync:window label:label];
 }
 @end

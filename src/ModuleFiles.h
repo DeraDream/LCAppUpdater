@@ -2,6 +2,7 @@
 #import <mach-o/loader.h>
 #import <sys/stat.h>
 #import <stdio.h>
+#import "ModuleCommands.h"
 
 @protocol LCUModuleSigner
 +(NSProgress *)signFilesWithURLs:(NSArray *)urls completionHandler:(void (^)(BOOL,NSError *))handler;
@@ -21,25 +22,28 @@ static NSData *LCUModuleData(NSURL *file){
     return [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:NULL];
 }
 // Only thin arm64 device libraries. Never load a downloaded image to inspect it.
-static NSDictionary *LCUInspect(NSData *data){
+static NSDictionary *LCUReadInfo(NSData *data,NSString **reason){
+    if(reason)*reason=data?@"文件头不完整":@"读取失败或超过 64 MB";
     if(data.length<sizeof(struct mach_header_64))return nil;
     const uint8_t *bytes=data.bytes;
     const struct mach_header_64 *h=data.bytes;
+    if(reason)*reason=@"需要独立 arm64 动态库";
     if(h->magic!=MH_MAGIC_64||h->cputype!=CPU_TYPE_ARM64||(h->cpusubtype&~CPU_SUBTYPE_MASK)!=CPU_SUBTYPE_ARM64_ALL||h->filetype!=MH_DYLIB||h->sizeofcmds>data.length-sizeof(*h))return nil;
     NSUInteger off=sizeof(*h),end=off+h->sizeofcmds;
     NSString *uuid=nil;
     uint32_t minOS=0,current=0;
     BOOL signature=NO;
+    if(reason)*reason=@"模块加载记录异常";
     for(uint32_t i=0;i<h->ncmds;i++){
         if(end-off<sizeof(struct load_command))return nil;
         const struct load_command *cmd=(const void *)(bytes+off);
-        if(cmd->cmdsize<8||cmd->cmdsize%8||cmd->cmdsize>end-off)return nil;
+        if(!LCUValidCommand(bytes+off,cmd->cmd,cmd->cmdsize,(uint32_t)(end-off)))return nil;
         if(cmd->cmd==LC_UUID&&cmd->cmdsize>=sizeof(struct uuid_command)){
             const struct uuid_command *u=(const void *)cmd;
             uuid=[[[[NSUUID alloc] initWithUUIDBytes:u->uuid] UUIDString] lowercaseString];
         }else if(cmd->cmd==LC_BUILD_VERSION&&cmd->cmdsize>=sizeof(struct build_version_command)){
             const struct build_version_command *b=(const void *)cmd;
-            if(b->platform!=PLATFORM_IOS)return nil;
+            if(b->platform!=PLATFORM_IOS){if(reason)*reason=@"非 iOS 真机模块";return nil;}
             minOS=b->minos;
         }else if(cmd->cmd==LC_VERSION_MIN_IPHONEOS&&cmd->cmdsize>=sizeof(struct version_min_command)){
             minOS=((const struct version_min_command *)cmd)->version;
@@ -52,11 +56,13 @@ static NSDictionary *LCUInspect(NSData *data){
         }
         off+=cmd->cmdsize;
     }
-    if(!uuid||!minOS||off!=end)return nil;
+    if(!uuid||!minOS||off!=end){if(reason)*reason=!uuid?@"缺少 UUID":@"系统版本或记录长度异常";return nil;}
     NSOperatingSystemVersion required={minOS>>16,(minOS>>8)&255,minOS&255};
-    if(![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:required])return nil;
+    if(![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:required]){if(reason)*reason=@"需要更高 iOS 版本";return nil;}
+    if(reason)*reason=nil;
     return @{@"uuid":uuid,@"signed":@(signature),@"version":[NSString stringWithFormat:@"%u.%u.%u",current>>16,(current>>8)&255,current&255]};
 }
+static NSDictionary *LCUInspect(NSData *data){return LCUReadInfo(data,NULL);}
 static NSURL *LCUModuleStore(void){
     NSURL *base=[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     return [base URLByAppendingPathComponent:@"LCAppUpdater/Modules" isDirectory:YES];
@@ -80,7 +86,7 @@ static NSDictionary *LCUBinding(NSDictionary *info,NSString *name){
     NSString *uuid=info[@"uuid"];
     NSDictionary *saved=[NSUserDefaults.standardUserDefaults dictionaryForKey:LCUBindingKey(uuid)];
     if(saved)return saved;
-    NSDictionary *known=@{@"0c9109cd-cfc6-3048-882e-213c590e6e6a":@"0.1.0",@"d41698cb-cd3a-3b9a-b215-34b8c6038b3a":@"0.1.1",@"550f908e-d4d3-3a00-a331-144ca72c737a":@"0.1.2"};
+    NSDictionary *known=@{@"226da2cc-1626-30cb-a9ba-797e17dc746f":@"0.1.3",@"0c9109cd-cfc6-3048-882e-213c590e6e6a":@"0.1.0",@"d41698cb-cd3a-3b9a-b215-34b8c6038b3a":@"0.1.1",@"550f908e-d4d3-3a00-a331-144ca72c737a":@"0.1.2"};
     if(known[uuid])return @{@"source":@"DeraDream/LCAppUpdater",@"version":known[uuid]};
     if([uuid isEqual:@"c8e44788-2548-3450-8933-4fdc04d8c0fd"])return @{@"source":@"Kan9e/LCGridLayout",@"version":@"0.0.6"};
     if([LCUClassicName(name) isEqual:@"LCAppUpdater.dylib"]&&![info[@"version"] isEqual:@"0.0.0"])
@@ -95,12 +101,13 @@ static NSArray *LCUScanModules(void){
         if([base hasPrefix:@"."]||![base.pathExtension.lowercaseString isEqual:@"dylib"]||[base.lowercaseString isEqual:@"tweakloader.dylib"])continue;
         NSURL *file=[LCUModuleFolder() URLByAppendingPathComponent:name];
         NSData *data=LCUModuleData(file);
-        NSDictionary *info=LCUInspect(data);
+        NSString *reason=nil;
+        NSDictionary *info=LCUReadInfo(data,&reason);
         NSString *hash=LCUHash(data);
         NSDictionary *binding=LCUBinding(info,name);
         NSString *previous=info?[NSUserDefaults.standardUserDefaults stringForKey:[@"LCU.previous." stringByAppendingString:info[@"uuid"]]]:nil;
         BOOL rollback=previous.length==64&&[previous rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location==NSNotFound&&[NSFileManager.defaultManager fileExistsAtPath:LCUBackup(name,previous).path];
-        [list addObject:@{@"name":name,@"file":file,@"uuid":info[@"uuid"]?:@"",@"hash":hash?:@"",@"binding":binding?:@{},@"previous":rollback?previous:@""}];
+        [list addObject:@{@"problem":reason?:@"",@"name":name,@"file":file,@"uuid":info[@"uuid"]?:@"",@"hash":hash?:@"",@"binding":binding?:@{},@"previous":rollback?previous:@""}];
     }
     return list;
 }

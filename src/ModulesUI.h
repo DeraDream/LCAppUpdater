@@ -121,7 +121,7 @@
     UIListContentConfiguration *content=[UIListContentConfiguration subtitleCellConfiguration];
     content.text=LCUClassicName(name).stringByDeletingPathExtension;
     content.image=[UIImage systemImageNamed:@"puzzlepiece.extension"];
-    NSString *state=self.states[name]?:([m[@"uuid"] length]?@"设置更新源":@"不兼容或无法读取");
+    NSString *state=self.states[name]?:([m[@"uuid"] length]?@"设置更新源":m[@"problem"]);
     content.secondaryText=[NSString stringWithFormat:@"%@%@ %@",[name hasSuffix:@".disabled"]?@"已停用 · ":@"",m[@"binding"][@"version"]?:@"",state];
     content.secondaryTextProperties.color=UIColor.secondaryLabelColor;
     content.secondaryTextProperties.numberOfLines=0;

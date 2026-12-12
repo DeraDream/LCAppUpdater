@@ -17,17 +17,15 @@ static BOOL matchesLabel(UIView *v,NSSet *ids){
 static void placeBadge(UIImageView *icon,BOOL left,NSMutableArray *badges){
     UIView *parent=icon.superview;
     if(!parent||icon.hidden||icon.alpha<0.01||CGRectGetWidth(icon.frame)<28)return;
-    UIImageView *dot=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"arrow.up" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold]]];
-    dot.contentMode=UIViewContentModeCenter;
+    UIView *dot=[UIView new];
     dot.userInteractionEnabled=NO;
     dot.isAccessibilityElement=NO;
     dot.backgroundColor=UIColor.systemBlueColor;
-    dot.tintColor=UIColor.whiteColor;
-    dot.layer.cornerRadius=10;
+    dot.layer.cornerRadius=6;
     dot.layer.borderWidth=1.5;
-    dot.layer.borderColor=UIColor.whiteColor.CGColor;
-    dot.bounds=CGRectMake(0,0,20,20);
-    dot.center=CGPointMake(left?CGRectGetMinX(icon.frame)+7:CGRectGetMaxX(icon.frame)-7,CGRectGetMinY(icon.frame)+7);
+    dot.layer.borderColor=[UIColor.systemBackgroundColor resolvedColorWithTraitCollection:icon.traitCollection].CGColor;
+    dot.bounds=CGRectMake(0,0,12,12);
+    dot.center=CGPointMake(left?CGRectGetMinX(icon.frame)+4:CGRectGetMaxX(icon.frame)-4,CGRectGetMinY(icon.frame)+4);
     [parent addSubview:dot];
     [badges addObject:dot];
 }

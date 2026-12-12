@@ -78,9 +78,18 @@ static UITabBar *findBar(UIView *v){
         covers=[NSMutableArray new];
         badges=[NSMutableArray new];
         banner=[UIButton buttonWithType:UIButtonTypeSystem];
-        banner.backgroundColor=UIColor.systemBlueColor;
-        banner.layer.cornerRadius=15;
-        [banner setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        UIButtonConfiguration *style=[UIButtonConfiguration plainButtonConfiguration];
+        style.baseForegroundColor=UIColor.labelColor;
+        style.imagePadding=5;
+        style.contentInsets=NSDirectionalEdgeInsetsMake(0,0,0,0);
+        style.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+        UIBackgroundConfiguration *glass=[UIBackgroundConfiguration clearConfiguration];
+        glass.visualEffect=[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+        glass.strokeWidth=0.5;
+        glass.strokeColor=[UIColor.labelColor colorWithAlphaComponent:0.12];
+        glass.backgroundInsets=NSDirectionalEdgeInsetsMake(6,0,6,0);
+        style.background=glass;
+        banner.configuration=style;
         [banner addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
         [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     }
@@ -278,7 +287,7 @@ static UITabBar *findBar(UIView *v){
     [badges removeAllObjects];
     for(UIView *v in covers)[v removeFromSuperview];
     [covers removeAllObjects];
-    [banner removeFromSuperview];
+    banner.hidden=YES;
     UIApplication *app=UIApplication.sharedApplication;
     if(app.applicationState!=UIApplicationStateActive)return;
     window=nil;
@@ -316,11 +325,27 @@ static UITabBar *findBar(UIView *v){
     [self advance:now];
     if(badgeIDs.count)markApps(window,badgeIDs,badgeKeys,badges);
     if(!pending.count&&!running&&!queue.count)return;
-    NSString *title=running?@"正在等待原生安装 · 停止后续更新":queue.count?@"等待更新 · 点击取消":pending.count==1?[NSString stringWithFormat:@"↑ %@ 可更新到 %@",pending[0][@"name"],pending[0][@"version"]]:[NSString stringWithFormat:@"↑ %lu 个应用可更新",(unsigned long)pending.count];
-    [banner setTitle:title forState:UIControlStateNormal];
-    CGFloat width=MIN(270,window.bounds.size.width-116);
-    banner.frame=CGRectMake((window.bounds.size.width-width)/2,window.safeAreaInsets.top+5,width,32);
-    [window addSubview:banner];
+    // Keep both toolbar groups clear, including the invisible touch area.
+    CGRect safe=window.safeAreaLayoutGuide.layoutFrame;
+    CGFloat available=CGRectGetWidth(safe)-224;
+    if(available<44)return;
+    BOOL compact=available<96;
+    CGFloat width=MIN(available,compact?72:108);
+    NSString *count=pending.count>99?@"99+":[NSString stringWithFormat:@"%lu",(unsigned long)pending.count];
+    NSString *label=running?@"安装中":queue.count?@"等待中":[count stringByAppendingString:@" 个更新"];
+    NSString *text=compact?(running||queue.count?@"":count):label;
+    NSString *symbol=running?@"arrow.down.circle":queue.count?@"clock":@"arrow.up.circle.fill";
+    UIButtonConfiguration *style=banner.configuration;
+    UIImage *glyph=[UIImage systemImageNamed:symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium]];
+    style.image=[glyph imageWithTintColor:UIColor.systemBlueColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    style.attributedTitle=[[NSAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
+    banner.configuration=style;
+    banner.accessibilityLabel=label;
+    banner.accessibilityHint=running?@"停止后续更新，当前安装不受影响":queue.count?@"取消等待中的更新":@"查看可更新的应用和版本";
+    banner.frame=CGRectMake(floor(CGRectGetMidX(safe)-width/2),CGRectGetMinY(safe),width,44);
+    if(banner.superview!=window)[window addSubview:banner];
+    banner.hidden=NO;
+
 }
 @end
 

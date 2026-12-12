@@ -18,9 +18,10 @@ function catalog(apps){
     const text=x=>typeof x==='string'?x.trim():'';
     const history=(Array.isArray(a.versions)?a.versions:[]).filter(x=>x&&text(x.version)).slice(0,30);
     if(!history.length&&text(a.version))history.push(a);
+    const summary=text(a.subtitle)||text(a.localizedDescription);
     out.push({id:a.bundleIdentifier.trim().toLowerCase(),version:text(v.version)||text(history[0]?.version),
       url:valid(v)?v.downloadURL.trim():'',name:text(a.name)||a.bundleIdentifier,
-      icon:text(a.iconURL),summary:text(a.subtitle)||text(a.localizedDescription),
+      icon:text(a.iconURL),summary,summaryPreview:summary.replace(/\s+/g,' '),
       history:history.map(x=>[text(x.version),text(x.versionDate).slice(0,10),text(x.versionDescription)].filter(Boolean).join('  ')).join('\n\n')});
   }
   return out;

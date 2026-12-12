@@ -114,7 +114,10 @@
         return;
     }
     [self.notice removeFromSuperview];
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:ok?@"模块签名完成":@"模块签名失败" message:text preferredStyle:UIAlertControllerStyleAlert];
+    [self presentSigningResultFrom:host title:ok?@"模块签名完成":@"模块签名失败" text:text];
+}
+-(void)presentSigningResultFrom:(UIViewController *)host title:(NSString *)title text:(NSString *)text {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:title message:text preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"关闭 App" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){
         kill(getpid(),SIGKILL);
@@ -333,7 +336,7 @@
     if(self.applying||sender.tag<0||(NSUInteger)sender.tag>=self.modules.count)return;
     NSDictionary *m=self.modules[sender.tag];
     if(![m[@"uuid"] length]){
-        [self message:@"无法签名" text:m[@"problem"]];return;
+        [self presentSigningResultFrom:self title:@"无法签名" text:m[@"problem"]];return;
     }
     [self apply:m release:nil rollback:NO];
 }
@@ -410,7 +413,7 @@
             [self reloadModules];
             if(resign){
                 NSString *message=[NSString stringWithFormat:@"%@ 已重新签名。请完全退出并重新打开 LiveContainer 后生效。",m[@"name"]];
-                [self message:error?@"签名失败":@"签名成功" text:error?:message];
+                [self presentSigningResultFrom:self title:error?@"签名失败":@"签名成功" text:error?:message];
             }else{
                 [self message:error?@"未替换模块":@"重启后生效" text:error?:@"旧版已备份。请完全退出 LiveContainer 后重新打开。"];
             }

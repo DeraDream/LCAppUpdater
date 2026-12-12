@@ -140,9 +140,12 @@ static NSURL *LCUSecureURL(id value, NSURL *base){
     BOOL remove=[state isEqual:@"remove"],update=[state isEqual:@"update"];
     UIListContentConfiguration *info=[UIListContentConfiguration subtitleCellConfiguration];
     info.text=item[@"name"];
-    info.secondaryText=update?[NSString stringWithFormat:@"%@ → %@",v,remote]:remove?[NSString stringWithFormat:@"已安装 %@ · 源 %@",v,remote]:remote;
+    NSString *version=update?[NSString stringWithFormat:@"%@ → %@",v,remote]:remove?[NSString stringWithFormat:@"已安装 %@ · 源 %@",v,remote]:remote;
+    NSString *preview=item[@"summaryPreview"];
+    info.secondaryText=version.length&&preview.length?[NSString stringWithFormat:@"%@\n%@",version,preview]:version.length?version:preview;
     info.secondaryTextProperties.color=UIColor.secondaryLabelColor;
-    info.secondaryTextProperties.numberOfLines=0;
+    info.secondaryTextProperties.numberOfLines=preview.length?(version.length?3:2):0;
+    info.secondaryTextProperties.lineBreakMode=NSLineBreakByTruncatingTail;
     info.directionalLayoutMargins=NSDirectionalEdgeInsetsMake(17,64,17,6);
     cell.contentConfiguration=info;
     [cell bringSubviewToFront:cell.appIcon];

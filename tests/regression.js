@@ -131,6 +131,12 @@ test('app details retain version notes and unavailable apps cannot trigger insta
   assert.equal(sourceItem(r,{[coop.id]:'1.1.7'}).action,'unavailable');
   assert.deepEqual(updates([r],{[coop.id]:'1.1.7'}),[]);
 });
+test('source row previews prefer subtitle and flatten description without changing detail text',()=>{
+  const entries=catalog([{subtitle:' Subtitle ',localizedDescription:'Long description'},
+    {subtitle:' ',localizedDescription:'First\n\nSecond'},{}].map(a=>({...a,bundleIdentifier:coop.id})));
+  assert.deepEqual(entries.map(r=>r.summaryPreview),['Subtitle','First Second','']);
+  assert.equal(entries[1].summary,'First\n\nSecond');
+});
 test('source list recomputes actions after install and uninstall without changing the catalog',()=>{
   const {sourceItems}=require('../src/core');
   const rows=[coop,b,{...a,url:''}];

@@ -110,11 +110,21 @@ static UITabBar *findBar(UIView *v){
     }
     return self;
 }
+// Render only: tab changes and completed checks must not start another fetch or advance the queue.
+-(void)syncUpdateRowForBar:(UITabBar *)bar {
+    UIWindow *w=bar.window;
+    if(!w.isKeyWindow||bar.items.count<4||w.rootViewController.presentedViewController)return;
+    NSString *label=@"";
+    if(bar.selectedItem==bar.items[1]&&!waitingItem&&!(running&&card))
+        label=[[js[@"rowTitle"] callWithArguments:@[pending?:@[],running?:NSNull.null,@(queue.count)]] toString];
+    [rowHost sync:w label:label];
+}
 -(void)rebuild {
     pending=[[js[@"updates"] callWithArguments:@[rows?:@[],local?:@{},sources?:@[]]] toArray];
     NSDictionary *index=[[js[@"badgeIndex"] callWithArguments:@[pending?:@[],gridKeys?:@{}]] toDictionary];
     badgeIDs=[NSSet setWithArray:index[@"ids"]?:@[]];
     badgeKeys=[NSSet setWithArray:index[@"keys"]?:@[]];
+    [self syncUpdateRowForBar:findBar(window)];
     [self refreshGrid];
 }
 -(void)refreshGrid {
@@ -187,6 +197,7 @@ static UITabBar *findBar(UIView *v){
     UIWindow *w=bar.window;
     if(!w||!w.isKeyWindow||bar.items.count<4||!bar.selectedItem||findBar(w)!=bar)return;
     window=w;
+    [self syncUpdateRowForBar:bar];
     [modules sync:bar];
     if(bar.selectedItem!=bar.items.firstObject){
         [sourceGrid removeFromSuperview];
@@ -611,14 +622,12 @@ static UITabBar *findBar(UIView *v){
     if(waitingItem){[self continueSourceItem:now];return;}
     [self advance:now];
     if(badgeIDs.count)markApps(window,badgeIDs,badgeKeys,badges);
-    NSString *label=[[js[@"rowTitle"] callWithArguments:@[pending?:@[],running?:NSNull.null,@(queue.count)]] toString];
     if(running&&card){
         UIView *host=window.rootViewController.view;
         if(card.superview!=host){card.frame=host.bounds;[host addSubview:card];}
         if(download)[card showTask:download now:now number:batchTotal-queue.count total:batchTotal];
-        label=@"";
     }
-    [rowHost sync:window label:label];
+    [self syncUpdateRowForBar:bar];
 }
 @end
 

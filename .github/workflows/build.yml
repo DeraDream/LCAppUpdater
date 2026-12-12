@@ -10,6 +10,7 @@ jobs:
       - run: node tests/core.js
       - run: node --test tests/regression.js
       - run: cc -Wall -Werror tests/module_commands.c -o "$RUNNER_TEMP/check-modules" && "$RUNNER_TEMP/check-modules"
+      - run: cc -Wall -Werror tests/package_cleanup.c -o "$RUNNER_TEMP/check-cleanup" && "$RUNNER_TEMP/check-cleanup"
       - run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:

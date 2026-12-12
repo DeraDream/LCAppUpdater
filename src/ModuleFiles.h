@@ -113,7 +113,8 @@ static NSArray *LCUScanModules(void){
 }
 
 typedef void (^LCUInstallResult)(NSString *error);
-static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *bytes,NSString *digest,BOOL rollback,LCUInstallResult result){
+typedef NS_ENUM(NSUInteger, LCUFileOperation){LCUUpgrade,LCURollback,LCUResign};
+static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *bytes,NSString *digest,LCUFileOperation operation,LCUInstallResult result){
     NSFileManager *fm=NSFileManager.defaultManager;
     NSURL *target=module[@"file"];
     NSString *name=module[@"name"];
@@ -124,7 +125,7 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
     if(![LCUHash(bytes) isEqual:digest]){result(@"文件大小或 SHA-256 校验失败。");return;}
     NSDictionary *candidate=LCUInspect(bytes);
     if(!candidate){result(@"需要适用于本机系统的 arm64 iOS 动态库。");return;}
-    if(!rollback&&[candidate[@"uuid"] isEqual:module[@"uuid"]]){result(@"该文件与当前模块的构建标识相同。");return;}
+    if(operation==LCUUpgrade&&[candidate[@"uuid"] isEqual:module[@"uuid"]]){result(@"该文件与当前模块的构建标识相同。");return;}
     Class<LCUModuleSigner> signer=(id)NSClassFromString(@"LCUtils");
     if(![(id)signer respondsToSelector:@selector(signFilesWithURLs:completionHandler:)]){
         result(@"当前 LiveContainer 没有可用的模块签名接口。");return;
@@ -147,12 +148,14 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
             finish(@"签名后模块检查失败。");return;
         }
         NSString *newHash=LCUHash(signedFile);
-        NSURL *backup=LCUBackup(name,module[@"hash"]);
-        NSError *failure=nil;
-        if(![fm createDirectoryAtURL:backup.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&failure]||
-           (![fm fileExistsAtPath:backup.path]&&![old writeToURL:backup options:NSDataWritingWithoutOverwriting error:&failure])||
-           ![LCUHash(LCUModuleData(backup)) isEqual:module[@"hash"]]){
-            finish(failure.localizedDescription?:@"旧版备份校验失败。");return;
+        if(operation!=LCUResign){
+            NSURL *backup=LCUBackup(name,module[@"hash"]);
+            NSError *failure=nil;
+            if(![fm createDirectoryAtURL:backup.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&failure]||
+               (![fm fileExistsAtPath:backup.path]&&![old writeToURL:backup options:NSDataWritingWithoutOverwriting error:&failure])||
+               ![LCUHash(LCUModuleData(backup)) isEqual:module[@"hash"]]){
+                finish(failure.localizedDescription?:@"旧版备份校验失败。");return;
+            }
         }
         if(![LCUHash(LCUModuleData(target)) isEqual:module[@"hash"]]||
            ![LCUHash(LCUModuleData(stage)) isEqual:newHash]){
@@ -161,6 +164,7 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
         if(rename(stage.fileSystemRepresentation,target.fileSystemRepresentation)!=0){
             finish(@"无法完成原子替换，已保留旧版。");return;
         }
+        if(operation==LCUResign){result(nil);return;}
         NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
         if(binding.count)[defaults setObject:binding forKey:LCUBindingKey(checked[@"uuid"])];
         [defaults setObject:module[@"hash"] forKey:[@"LCU.previous." stringByAppendingString:checked[@"uuid"]]];

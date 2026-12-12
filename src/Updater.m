@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "core.h"
+#import "PackageCleanup.h"
 #import "Badges.h"
 #import "UpdatesUI.h"
 
@@ -87,6 +88,16 @@ static UITabBar *findBar(UIView *v){
 }
 -(instancetype)init {
     if((self=[super init])){
+        struct timespec launch;
+        if(clock_gettime(CLOCK_REALTIME,&launch)==0){
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                NSFileManager *fm=NSFileManager.defaultManager;
+                NSURL *documents=[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+                NSURL *inbox=[documents URLByAppendingPathComponent:@"Inbox" isDirectory:YES];
+                if(inbox)LCUPurgePackages(inbox.fileSystemRepresentation,launch);
+                if(fm.temporaryDirectory)LCUPurgePackages(fm.temporaryDirectory.fileSystemRepresentation,launch);
+            });
+        }
         js=[JSContext new];
         [js evaluateScript:[NSString stringWithUTF8String:(const char *)core_js]];
         modules=[[LCUModuleManager alloc] initWithJS:js];

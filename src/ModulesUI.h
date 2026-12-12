@@ -7,6 +7,9 @@
 @property(strong) UIButton *entry;
 @property(strong) NSUUID *generation;
 @property BOOL applying;
+@property(atomic) BOOL onTweaksPage;
+@property NSUInteger nativeJobs;
+@property(weak) UIView *notice;
 @property NSTimeInterval lastScan;
 @end
 
@@ -14,6 +17,7 @@
 -(instancetype)initWithJS:(JSContext *)js {
     if((self=[super initWithStyle:UITableViewStyleInsetGrouped])){
         _js=js;
+        [self observeHostSigning];
         _states=[NSMutableDictionary new];
         _releases=[NSMutableDictionary new];
         UIButtonConfiguration *c=[UIButtonConfiguration filledButtonConfiguration];
@@ -26,8 +30,96 @@
     }
     return self;
 }
+-(void)showSigningNotice:(NSString *)text color:(UIColor *)color duration:(NSTimeInterval)duration {
+    [self.notice removeFromSuperview];
+    UIWindow *w=self.entry.window;
+    if(!w)return;
+    UIVisualEffectView *panel=[[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
+    self.notice=panel;
+    panel.userInteractionEnabled=NO;
+    panel.clipsToBounds=YES;
+    panel.layer.cornerRadius=17;
+    panel.layer.cornerCurve=kCACornerCurveContinuous;
+    panel.translatesAutoresizingMaskIntoConstraints=NO;
+    UILabel *label=[UILabel new];
+    label.text=text;
+    label.textColor=color;
+    label.numberOfLines=0;
+    label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    label.textAlignment=NSTextAlignmentCenter;
+    label.translatesAutoresizingMaskIntoConstraints=NO;
+    [panel.contentView addSubview:label];
+    [w addSubview:panel];
+    [NSLayoutConstraint activateConstraints:@[
+        [panel.centerXAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.centerXAnchor],
+        [panel.topAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.topAnchor constant:54],
+        [panel.widthAnchor constraintLessThanOrEqualToAnchor:w.safeAreaLayoutGuide.widthAnchor constant:-32],
+        [label.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
+        [label.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+        [label.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:13],
+        [label.bottomAnchor constraintEqualToAnchor:panel.contentView.bottomAnchor constant:-13]
+    ]];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,text);
+    if(duration>0)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(duration*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        [UIView animateWithDuration:0.2 animations:^{panel.alpha=0;} completion:^(BOOL finished){[panel removeFromSuperview];}];
+    });
+}
+-(void)observeHostSigning {
+    Class cls=NSClassFromString(@"LCUtils");
+    SEL sel=@selector(signFilesWithURLs:completionHandler:);
+    Method method=class_getClassMethod(cls,sel);
+    if(!method||method_getNumberOfArguments(method)!=4)return;
+    char type[64];
+    method_getReturnType(method,type,sizeof(type));
+    if(type[0]!='@')return;
+    method_getArgumentType(method,2,type,sizeof(type));
+    if(type[0]!='@')return;
+    method_getArgumentType(method,3,type,sizeof(type));
+    if(strncmp(type,"@?",2))return;
+    typedef void (^Completion)(BOOL,NSError *);
+    typedef NSProgress *(*Sign)(id,SEL,NSArray *,Completion);
+    Sign original=(Sign)method_getImplementation(method);
+    __weak typeof(self) weakSelf=self;
+    IMP observer=imp_implementationWithBlock(^NSProgress *(id owner,NSArray *urls,Completion callback){
+        LCUModuleManager *manager=weakSelf;
+        BOOL observe=manager.onTweaksPage&&callback&&urls.count>0;
+        if(observe){
+            NSString *prefix=[LCUModuleFolder().standardizedURL.path stringByAppendingString:@"/"];
+            for(NSURL *file in urls){
+                if(![file isKindOfClass:NSURL.class]||!file.isFileURL||![file.standardizedURL.path hasPrefix:prefix]){
+                    observe=NO;break;
+                }
+            }
+        }
+        // Staged single-module files live in Application Support, not Tweaks.
+        if(!observe)return original(owner,sel,urls,callback);
+        NSUInteger count=urls.count;
+        dispatch_async(dispatch_get_main_queue(),^{
+            manager.nativeJobs++;
+            manager.entry.enabled=NO;
+            [manager showSigningNotice:[NSString stringWithFormat:@"正在签名 %lu 个模块…",(unsigned long)count] color:UIColor.labelColor duration:0];
+        });
+        return original(owner,sel,urls,^(BOOL ok,NSError *error){
+            callback(ok,error);
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(manager.nativeJobs)manager.nativeJobs--;
+                if(manager.nativeJobs)return;
+                manager.entry.enabled=YES;
+                manager.lastScan=0;
+                if(ok&&!error){
+                    NSString *text=[NSString stringWithFormat:@"✓ 已签名 %lu 个模块\n请完全退出并重新打开 LiveContainer 使签名生效。",(unsigned long)count];
+                    [manager showSigningNotice:text color:UIColor.labelColor duration:5];
+                }else{
+                    [manager showSigningNotice:@"签名失败，请检查证书和原生错误提示。" color:UIColor.systemRedColor duration:4];
+                }
+            });
+        });
+    });
+    class_replaceMethod(object_getClass(cls),sel,observer,method_getTypeEncoding(method));
+}
 -(void)sync:(UITabBar *)bar {
-    if(!bar.window||bar.items.count<4||bar.selectedItem!=bar.items[2]){[self.entry removeFromSuperview];return;}
+    self.onTweaksPage=bar.window&&bar.items.count>=4&&bar.selectedItem==bar.items[2];
+    if(!self.onTweaksPage){[self.notice removeFromSuperview];[self.entry removeFromSuperview];return;}
     UIView *host=bar.window.rootViewController.view;
     CGRect f=[bar convertRect:bar.bounds toView:host];
     CGFloat bottom=CGRectGetMinY(f);
@@ -43,6 +135,9 @@
     if(!host||host.presentedViewController||self.parentViewController)return;
     UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:self];
     nav.modalPresentationStyle=UIModalPresentationPageSheet;
+    nav.sheetPresentationController.detents=@[[UISheetPresentationControllerDetent mediumDetent],[UISheetPresentationControllerDetent largeDetent]];
+    nav.sheetPresentationController.prefersGrabberVisible=YES;
+    [self.notice removeFromSuperview];
     [host presentViewController:nav animated:YES completion:nil];
     if(!self.applying&&NSProcessInfo.processInfo.systemUptime-self.lastScan>10)[self reloadModules];
 }
@@ -126,17 +221,26 @@
     content.secondaryTextProperties.color=UIColor.secondaryLabelColor;
     content.secondaryTextProperties.numberOfLines=0;
     cell.contentConfiguration=content;
-    cell.accessoryView=nil;
-    if([self.releases[name][@"newer"] boolValue]){
-        UIButtonConfiguration *style=[UIButtonConfiguration tintedButtonConfiguration];
-        style.title=@"更新";
+    UIStackView *buttons=[UIStackView new];
+    buttons.spacing=6;
+    buttons.alignment=UIStackViewAlignmentCenter;
+    BOOL newer=[self.releases[name][@"newer"] boolValue];
+    for(NSString *title in (newer?@[@"更新",@"签名"]:@[@"签名"])){
+        BOOL sign=[title isEqual:@"签名"];
+        UIButtonConfiguration *style=sign?[UIButtonConfiguration tintedButtonConfiguration]:[UIButtonConfiguration filledButtonConfiguration];
+        style.title=title;
+        style.buttonSize=UIButtonConfigurationSizeSmall;
+        style.contentInsets=NSDirectionalEdgeInsetsMake(7,10,7,10);
         style.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
         UIButton *button=[UIButton buttonWithConfiguration:style primaryAction:nil];
         button.tag=path.row;
-        [button sizeToFit];
-        [button addTarget:self action:@selector(update:) forControlEvents:UIControlEventTouchUpInside];
-        cell.accessoryView=button;
+        button.accessibilityLabel=[NSString stringWithFormat:@"%@ %@",title,content.text];
+        [button addTarget:self action:sign?@selector(resignModule:):@selector(update:) forControlEvents:UIControlEventTouchUpInside];
+        [buttons addArrangedSubview:button];
     }
+    CGSize size=[buttons systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    buttons.frame=CGRectMake(0,0,ceil(size.width),MAX(36,ceil(size.height)));
+    cell.accessoryView=buttons;
     return cell;
 }
 -(void)configure:(NSDictionary *)m {
@@ -164,6 +268,14 @@
         [self reloadModules];
     }]];
     [self presentViewController:a animated:YES completion:nil];
+}
+-(void)resignModule:(UIButton *)sender {
+    if(self.applying||sender.tag<0||(NSUInteger)sender.tag>=self.modules.count)return;
+    NSDictionary *m=self.modules[sender.tag];
+    if(![m[@"uuid"] length]){
+        [self message:@"无法签名" text:m[@"problem"]];return;
+    }
+    [self apply:m release:nil rollback:NO];
 }
 -(void)update:(UIButton *)sender {
     if(sender.tag>=0&&(NSUInteger)sender.tag<self.modules.count)[self ask:self.modules[sender.tag] rollback:NO];
@@ -219,13 +331,14 @@
 }
 -(void)apply:(NSDictionary *)m release:(NSDictionary *)release rollback:(BOOL)rollback {
     if(self.applying)return;
+    BOOL resign=!rollback&&!release;
     self.applying=YES;
     self.generation=NSUUID.UUID;
     self.navigationController.modalInPresentation=YES;
     self.navigationItem.leftBarButtonItem.enabled=NO;
     self.navigationItem.rightBarButtonItem.enabled=NO;
     self.tableView.userInteractionEnabled=NO;
-    self.title=rollback?@"正在恢复备份…":@"正在下载并签名…";
+    self.title=resign?@"正在重新签名…":rollback?@"正在恢复备份…":@"正在下载并签名…";
     LCUInstallResult done=^(NSString *error){
         dispatch_async(dispatch_get_main_queue(),^{
             self.applying=NO;
@@ -235,13 +348,24 @@
             self.tableView.userInteractionEnabled=YES;
             self.title=@"模块更新";
             [self reloadModules];
-            [self message:error?@"未替换模块":@"重启后生效" text:error?:@"旧版已备份。请完全退出 LiveContainer 后重新打开。"];
+            if(resign){
+                NSString *message=[NSString stringWithFormat:@"%@ 已重新签名。请完全退出并重新打开 LiveContainer 后生效。",m[@"name"]];
+                [self message:error?@"签名失败":@"签名成功" text:error?:message];
+            }else{
+                [self message:error?@"未替换模块":@"重启后生效" text:error?:@"旧版已备份。请完全退出 LiveContainer 后重新打开。"];
+            }
         });
     };
+    if(resign){
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            LCUInstallModule(m,nil,LCUModuleData(m[@"file"]),m[@"hash"],LCUResign,done);
+        });
+        return;
+    }
     if(rollback){
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             NSData *backup=LCUModuleData(LCUBackup(m[@"name"],m[@"previous"]));
-            LCUInstallModule(m,LCUBinding(LCUInspect(backup),m[@"name"]),backup,m[@"previous"],YES,done);
+            LCUInstallModule(m,LCUBinding(LCUInspect(backup),m[@"name"]),backup,m[@"previous"],LCURollback,done);
         });
         return;
     }
@@ -252,7 +376,7 @@
     NSURLRequest *req=[NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
     [[NSURLSession.sharedSession downloadTaskWithRequest:req completionHandler:^(NSURL *temp,NSURLResponse *response,NSError *error){
         if(!temp||error||![response.URL.scheme isEqual:@"https"]||[(NSHTTPURLResponse *)response statusCode]!=200){done(error.localizedDescription?:@"模块下载失败。");return;}
-        LCUInstallModule(m,binding,LCUModuleData(temp),release[@"hash"],NO,done);
+        LCUInstallModule(m,binding,LCUModuleData(temp),release[@"hash"],LCUUpgrade,done);
     }] resume];
 }
 @end

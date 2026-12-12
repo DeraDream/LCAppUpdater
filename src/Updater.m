@@ -9,7 +9,7 @@
 + (NSURL *)appGroupPath;
 @end
 
-static NSDictionary *scan(NSMutableDictionary *keys) {
+static NSDictionary *scan(NSMutableDictionary *keys,NSMutableDictionary *dates) {
     NSFileManager *fm=NSFileManager.defaultManager;
     NSURL *doc=[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
     Class<LCGroupPath> c=(id)NSClassFromString(@"LCSharedUtils");
@@ -29,6 +29,7 @@ static NSDictionary *scan(NSMutableDictionary *keys) {
             key=[key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
             NSString *identity=[NSString stringWithFormat:@"%@:%@:%@",[root isEqual:doc]?@"local":@"shared",i[@"CFBundleIdentifier"]?:@"",u.lastPathComponent];
             keys[identity]=key;
+            if([m[@"installationDate"] isKindOfClass:NSDate.class])dates[key]=m[@"installationDate"];
             NSString *v=i[@"CFBundleShortVersionString"];
             if(d[key]||[m[@"isHidden"] boolValue]||[i[@"isHidden"] boolValue]||[i[@"isLocked"] boolValue]||[m[@"isLocked"] boolValue]||![v isKindOfClass:NSString.class]||!v.length)d[key]=@NO;
             else d[key]=[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -48,6 +49,7 @@ static UITabBar *findBar(UIView *v){
 }
 
 #import "SourcesUI.h"
+#import "ModulesUI.h"
 @protocol LCUGridRemoval
 -(NSDictionary *)allEntriesByKey;
 -(void)confirmUninstallEntry:(id)entry;
@@ -59,16 +61,23 @@ static UITabBar *findBar(UIView *v){
     JSContext *js;
     LCURowHost *rowHost;
     LCUSourceGrid *sourceGrid;
+    LCUModuleManager *modules;
     NSDictionary *library,*waitingItem;
     NSString *waitingIdentity;
     BOOL nativeSources;
     NSTimeInterval waitUntil;
-    NSDictionary *local,*gridKeys;
+    NSDictionary *local,*gridKeys,*installDates;
+    NSDate *handoffDate;
+    BOOL reopenAfterStop;
     NSSet *badgeIDs,*badgeKeys;
     NSMutableArray *badges;
     NSArray *rows,*pending,*sources;
     NSMutableArray *queue;
-    NSDictionary *running;
+    NSDictionary *running,*transferRow;
+    NSURLSessionDownloadTask *download;
+    NSURL *packageURL;
+    NSString *phase,*token,*expectedFolder;
+    BOOL inboxPackage,sawPayload,didRescan;
     NSTimeInterval nextFetch,nextScan,deadline;
     BOOL busy,scanning,wasSource;
     __weak UIWindow *window;
@@ -77,10 +86,12 @@ static UITabBar *findBar(UIView *v){
     if((self=[super init])){
         js=[JSContext new];
         [js evaluateScript:[NSString stringWithUTF8String:(const char *)core_js]];
+        modules=[[LCUModuleManager alloc] initWithJS:js];
         badges=[NSMutableArray new];
         rowHost=[LCURowHost new];
         rowHost.row=[[LCUUpdateRow alloc] initWithFrame:CGRectZero];
         [rowHost.row addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
+        [self installUIObservers];
         [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     }
     return self;
@@ -158,9 +169,192 @@ static UITabBar *findBar(UIView *v){
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [window.rootViewController presentViewController:a animated:YES completion:nil];
 }
+-(void)syncTab:(UITabBar *)bar {
+    UIWindow *w=bar.window;
+    if(!w||!w.isKeyWindow||bar.items.count<4||!bar.selectedItem||findBar(w)!=bar)return;
+    window=w;
+    [modules sync:bar];
+    if(bar.selectedItem!=bar.items.firstObject){
+        [sourceGrid removeFromSuperview];
+        nativeSources=NO;
+        return;
+    }
+    if(!nativeSources)[self showSources:bar];
+}
+-(void)installUIObservers {
+    // Run after UIKit (and the host grid) changes selection, before the next frame.
+    void (^sync)(UITabBar *)=^(UITabBar *bar){
+        [self syncTab:bar];
+        dispatch_async(dispatch_get_main_queue(),^{[self syncTab:bar];});
+    };
+    SEL item=@selector(setSelectedItem:);
+    Method m=class_getInstanceMethod(UITabBar.class,item);
+    IMP oldItem=method_getImplementation(m);
+    method_setImplementation(m,imp_implementationWithBlock(^(UITabBar *bar,UITabBarItem *value){
+        ((void(*)(id,SEL,id))oldItem)(bar,item,value);
+        sync(bar);
+    }));
+    SEL index=@selector(setSelectedIndex:);
+    Method im=class_getInstanceMethod(UITabBarController.class,index);
+    IMP oldIndex=method_getImplementation(im);
+    method_setImplementation(im,imp_implementationWithBlock(^(UITabBarController *tabs,NSUInteger n){
+        ((void(*)(id,SEL,NSUInteger))oldIndex)(tabs,index,n);
+        if(tabs.isViewLoaded)sync(tabs.tabBar);
+    }));
+    SEL selected=@selector(setSelectedViewController:);
+    Method sm=class_getInstanceMethod(UITabBarController.class,selected);
+    IMP oldSelected=method_getImplementation(sm);
+    method_setImplementation(sm,imp_implementationWithBlock(^(UITabBarController *tabs,UIViewController *vc){
+        ((void(*)(id,SEL,id))oldSelected)(tabs,selected,vc);
+        if(tabs.isViewLoaded)sync(tabs.tabBar);
+    }));
+    // Preserve native selection and confirmation. Scope changes to the active host install.
+    SEL action=@selector(actionWithTitle:style:handler:);
+    Method am=class_getClassMethod(UIAlertAction.class,action);
+    IMP oldAction=method_getImplementation(am);
+    typedef void (^Handler)(UIAlertAction *);
+    method_setImplementation(am,imp_implementationWithBlock(^id(id cls,NSString *title,UIAlertActionStyle style,Handler handler){
+        if([self->phase isEqual:@"native"]&&style==UIAlertActionStyleDestructive&&[title isEqual:self->expectedFolder]){
+            title=[NSString stringWithFormat:@"覆盖更新 %@（%@）",self->running[@"name"],title];
+        }
+        if([self->phase isEqual:@"native"]&&style==UIAlertActionStyleCancel&&handler&&title.length){
+            NSString *abortTitle=[NSBundle.mainBundle localizedStringForKey:@"lc.appList.abortInstallation" value:@"Abort Installation" table:nil];
+            if([title isEqual:abortTitle]||[title isEqual:@"终止安装"]||[title isEqual:@"終止安裝"]){
+                NSString *ticket=self->token;
+                Handler original=handler;
+                handler=^(UIAlertAction *choice){
+                    original(choice);
+                    if([self->token isEqual:ticket]){
+                        if(self->inboxPackage)self->packageURL=nil; // LC removes its Inbox file after returning.
+                        [self clearTransfer:YES];
+                        dispatch_async(dispatch_get_main_queue(),^{[self tick:nil];});
+                    }
+                };
+            }
+        }
+        return ((id(*)(id,SEL,id,UIAlertActionStyle,Handler))oldAction)(cls,action,title,style,handler);
+    }));
+}
+-(void)clearTransfer:(BOOL)stopQueue {
+    [download cancel];
+    download=nil;
+    token=nil;transferRow=nil;didRescan=NO;handoffDate=nil;reopenAfterStop=NO;
+    if(packageURL)[NSFileManager.defaultManager removeItemAtURL:packageURL error:NULL];
+    packageURL=nil;
+    running=nil;
+    phase=nil;
+    expectedFolder=nil;
+    sawPayload=NO;
+    if(stopQueue)queue=nil;
+    nextScan=0;
+    rowHost.row.progress.hidden=YES;
+}
+-(void)startDownload:(NSDictionary *)item {
+    NSURL *url=LCUSecureURL(item[@"url"],nil);
+    if(!url){queue=nil;return;}
+    transferRow=@{@"id":item[@"id"],@"version":item[@"version"],@"name":item[@"name"],@"source":item[@"source"],@"url":item[@"url"]};
+    running=item;
+    phase=@"download";
+    deadline=NSProcessInfo.processInfo.systemUptime+1800;
+    NSString *ticket=NSUUID.UUID.UUIDString;
+    token=ticket;
+    NSString *file=[NSString stringWithFormat:@"LCUpdater-%@.ipa",ticket];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSURL *doc=[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+    NSURL *inbox=[doc URLByAppendingPathComponent:@"Inbox" isDirectory:YES];
+    NSURL *target=[inbox URLByAppendingPathComponent:file];
+    NSURL *fallback=[fm.temporaryDirectory URLByAppendingPathComponent:file];
+    download=[NSURLSession.sharedSession downloadTaskWithURL:url completionHandler:^(NSURL *temp,NSURLResponse *resp,NSError *error){
+        NSInteger code=[resp isKindOfClass:NSHTTPURLResponse.class]?[(NSHTTPURLResponse *)resp statusCode]:0;
+        NSURL *saved=nil;
+        if(!error&&temp&&code==200&&LCUSecureURL(resp.URL.absoluteString,nil)){
+            [fm createDirectoryAtURL:inbox withIntermediateDirectories:YES attributes:nil error:NULL];
+            if([fm moveItemAtURL:temp toURL:target error:NULL])saved=target;
+            else if([fm moveItemAtURL:temp toURL:fallback error:NULL])saved=fallback;
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(![self->token isEqual:ticket]){
+                if(saved)[fm removeItemAtURL:saved error:NULL];
+                return;
+            }
+            self->download=nil;
+            if(!saved){
+                [self clearTransfer:YES];
+                [self alert:error.localizedDescription?:@"下载失败，请检查下载地址和可用空间后重试。"];
+                return;
+            }
+            self->packageURL=saved;
+            self->inboxPackage=[saved isEqual:target];
+            self->phase=@"ready";
+            self->nextScan=0;
+        });
+    }];
+    [download resume];
+}
+-(void)advanceTransfer:(NSTimeInterval)now {
+    if([phase isEqual:@"ready"]&&now<deadline){
+        if(scanning||busy||nextScan==0)return;
+        NSString *key=running[@"id"];
+        NSString *installed=local[key];
+        BOOL fresh=[running[@"action"] isEqual:@"install"];
+        BOOL valid=fresh?!installed:([installed isKindOfClass:NSString.class]&&[[js[@"compare"] callWithArguments:@[running[@"version"],installed]] toInt32]==1);
+        if(!valid||![sources containsObject:running[@"source"]]||![rows containsObject:transferRow]){
+            [self clearTransfer:YES];
+            [self alert:@"应用或下载来源已变化，请重新选择。"];
+            return;
+        }
+        expectedFolder=[gridKeys allKeysForObject:key].firstObject;
+        expectedFolder=[[expectedFolder componentsSeparatedByString:@":"] lastObject];
+        handoffDate=[NSDate date];
+        phase=@"native";
+        deadline=now+600;
+        [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":packageURL}];
+        return;
+    }
+    BOOL finished=NO;
+    if([phase isEqual:@"native"]){
+        NSFileManager *fm=NSFileManager.defaultManager;
+        BOOL payload=[fm fileExistsAtPath:[fm.temporaryDirectory URLByAppendingPathComponent:@"Payload"].path];
+        finished=inboxPackage?![fm fileExistsAtPath:packageURL.path]:(sawPayload&&!payload);
+        sawPayload|=payload;
+        // Fallback when Inbox cannot be written: LC records this date after signing.
+        NSDate *stamp=installDates[running[@"id"]];
+        if(!inboxPackage&&stamp&&[stamp compare:handoffDate]!=NSOrderedAscending)finished=YES;
+        if(finished&&!didRescan){didRescan=YES;nextScan=0;return;}
+        if(finished&&(scanning||nextScan==0))return;
+    }
+    NSString *status=[[js[@"queueStep"] callWithArguments:@[running,NSNull.null,local?:@{},@[],@[],@NO,@NO,@NO]] toString];
+    NSString *step=[[js[@"transferStep"] callWithArguments:@[phase,@(finished),@([status isEqual:@"complete"]),@(now>=deadline)]] toString];
+    if([step isEqual:@"complete"])[self clearTransfer:NO];
+    else if([step isEqual:@"stopped"]){
+        BOOL retry=reopenAfterStop;
+        [self clearTransfer:YES];
+        if(retry&&pending.count)[self menu];
+    }
+    else if([step isEqual:@"timeout"]){
+        [self clearTransfer:YES];
+        [self alert:@"等待超时，已停止后续更新。请先确认原生安装状态。"];
+    }
+}
 -(void)menu {
+    if([phase isEqual:@"native"]&&inboxPackage&&![NSFileManager.defaultManager fileExistsAtPath:packageURL.path]){
+        reopenAfterStop=YES;
+        [self advanceTransfer:NSProcessInfo.processInfo.systemUptime];
+        return;
+    }
     if(!running&&queue.count){queue=nil; [self alert:@"已取消等待中的更新。"];return;}
-    if(running){[queue removeAllObjects]; [self alert:@"已取消后续队列。当前安装请在 LiveContainer 中处理。"];return;}
+    if(download||[phase isEqual:@"ready"]){[self clearTransfer:YES];[self tick:nil];return;}
+    if(running){
+        UIAlertController *a=[UIAlertController alertControllerWithTitle:@"安装状态" message:@"若已在原生弹窗中终止安装，可清除等待状态并重新选择更新。正在进行的原生安装不会被取消。" preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"继续等待" style:UIAlertActionStyleCancel handler:nil]];
+        if(queue.count)[a addAction:[UIAlertAction actionWithTitle:@"停止后续更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){self->queue=nil;}]];
+        [a addAction:[UIAlertAction actionWithTitle:@"已终止安装，重新选择" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+            [self clearTransfer:YES];
+            [self tick:nil];
+        }]];
+        [window.rootViewController presentViewController:a animated:YES completion:nil];
+        return;
+    }
     NSArray *snapshot=pending;
     if(!snapshot.count||window.rootViewController.presentedViewController)return;
     void (^choose)(NSArray *)=^(NSArray *items){
@@ -170,7 +364,7 @@ static UITabBar *findBar(UIView *v){
     };
     if(snapshot.count==1){
         NSDictionary *item=snapshot.firstObject;
-        NSString *message=[NSString stringWithFormat:@"%@ → %@\n%@\n替换时请选择原应用，重要数据请先备份。",local[item[@"id"]],item[@"version"],[NSURL URLWithString:item[@"url"]].host];
+        NSString *message=[NSString stringWithFormat:@"%@ → %@\n%@\n覆盖更新请选原应用的 .app 项，勿选“安装为新 App”。请先备份重要数据。",local[item[@"id"]],item[@"version"],[NSURL URLWithString:item[@"url"]].host];
         UIAlertController *alert=[UIAlertController alertControllerWithTitle:[@"更新 " stringByAppendingString:item[@"name"]] message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"立即更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){choose(snapshot);}]];
         [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -188,19 +382,18 @@ static UITabBar *findBar(UIView *v){
     [window.rootViewController presentViewController:nav animated:YES completion:nil];
 }
 -(void)advance:(NSTimeInterval)now {
+    if(running){[self advanceTransfer:now];return;}
     NSString *step=[[js[@"queueStep"] callWithArguments:@[running?:NSNull.null,queue.firstObject?:NSNull.null,local?:@{},pending?:@[],sources?:@[],@(now>=deadline),@(scanning),@(busy)]] toString];
-    if([step isEqual:@"complete"]){running=nil;nextScan=0;return;}
-    if([step isEqual:@"timeout"]||[step isEqual:@"stale"]){
+
+    if([step isEqual:@"stale"]){
         running=nil;queue=nil;
-        [self alert:[step isEqual:@"timeout"]?@"未检测到目标版本，队列已停止。请检查原生安装结果。":@"应用或源信息已变化，队列已停止。请重新选择更新。"];
+        [self alert:@"应用或源信息已变化，队列已停止。请重新选择更新。"];
         return;
     }
     if(![step isEqual:@"start"])return;
     NSDictionary *r=queue.firstObject;
     [queue removeObjectAtIndex:0];
-    running=r;
-    deadline=now+600;
-    [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":[NSURL URLWithString:r[@"url"]]}];
+    [self startDownload:r];
 }
 -(void)performSourceItem:(NSDictionary *)item {
     if(running||queue.count||busy||waitingItem){
@@ -252,9 +445,7 @@ static UITabBar *findBar(UIView *v){
     }
     NSURL *url=LCUSecureURL(item[@"url"],nil);
     if(!url)return;
-    running=item;
-    deadline=now+600;
-    [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":url}];
+    [self startDownload:item];
 }
 -(void)showSources:(UITabBar *)bar {
     if(nativeSources)return;
@@ -342,6 +533,7 @@ static UITabBar *findBar(UIView *v){
             for(UIWindow *w in ((UIWindowScene *)scene).windows)if(w.isKeyWindow)window=w;
     if(!window||window.rootViewController.presentedViewController)return;
     UITabBar *bar=findBar(window);
+    [modules sync:bar];
     if(bar.items.count<4){[sourceGrid removeFromSuperview];return;}
     BOOL source=bar.selectedItem==bar.items.firstObject;
     BOOL apps=bar.selectedItem==bar.items[1];
@@ -360,9 +552,11 @@ static UITabBar *findBar(UIView *v){
         nextScan=now+(running?2:5);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             NSMutableDictionary *keys=[NSMutableDictionary new];
-            NSDictionary *d=scan(keys);
+            NSMutableDictionary *dates=[NSMutableDictionary new];
+            NSDictionary *d=scan(keys,dates);
             dispatch_async(dispatch_get_main_queue(),^{
                 BOOL changed=![self->local isEqual:d]||![self->gridKeys isEqual:keys];
+                self->installDates=dates;
                 self->local=d;
                 self->gridKeys=keys;
                 self->scanning=NO;
@@ -379,6 +573,14 @@ static UITabBar *findBar(UIView *v){
     [self advance:now];
     if(badgeIDs.count)markApps(window,badgeIDs,badgeKeys,badges);
     NSString *label=[[js[@"rowTitle"] callWithArguments:@[pending?:@[],running?:NSNull.null,@(queue.count)]] toString];
+    rowHost.row.progress.hidden=YES;
+    if(download){
+        int64_t bytes=download.countOfBytesReceived,total=download.countOfBytesExpectedToReceive;
+        label=[[js[@"transferLabel"] callWithArguments:@[running[@"name"]?:@"应用",@(bytes),@(total)]] toString];
+        rowHost.row.progress.hidden=total<=0;
+        rowHost.row.progress.progress=total>0?(float)bytes/total:0;
+    }else if([phase isEqual:@"ready"])label=@"下载完成 · 点击取消";
+    else if(expectedFolder)label=[NSString stringWithFormat:@"覆盖 %@ 请选 %@",running[@"name"],expectedFolder];
     [rowHost sync:window label:label];
 }
 @end

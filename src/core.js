@@ -95,3 +95,52 @@ function sourceCheck(request,items,local){
   return ['install','update','remove'].includes(now.action)&&now.action===request.action&&now.installed===request.installed;
 }
 if(typeof module!=='undefined')Object.assign(module.exports,{sourceItem,sourceItems,sourceCheck});
+function transferStep(phase,finished,installed,expired){
+  if(phase==='download'||phase==='ready')return expired?'timeout':'wait';
+  if(phase!=='native')return 'wait';
+  if(finished)return installed?'complete':'stopped';
+  return expired?'timeout':'wait';
+}
+function transferLabel(name,bytes,total){
+  const progress=total>0?Math.min(100,Math.floor(Math.max(0,bytes)*100/total))+'%':(Math.max(0,bytes)/1000000).toFixed(1)+' MB';
+  return '↓ '+name+'  '+progress+' · 取消下载';
+}
+if(typeof module!=='undefined')Object.assign(module.exports,{transferStep,transferLabel});
+
+// Match a single stable asset. Do not guess when a release has several builds.
+function moduleSource(value){
+  if(typeof value!=='string')return null;
+  const input=value.trim().replace(/^https:\/\/github\.com\//i,'').replace(/\/$/,'');
+  if(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]+$/i.test(input)&&!['.','..'].includes(input.split('/')[1]))
+    return {repo:input,url:'https://api.github.com/repos/'+input+'/releases/latest'};
+  if(/^https:\/\/[a-z0-9.-]+\/[^\s?#]+\.json$/i.test(input))return {url:input};
+  return null;
+}
+function moduleRelease(binding,json){
+  const source=moduleSource(binding.source);
+  if(!source||!json||json.draft||json.prerelease)return null;
+  const tag=source.repo?json.tag_name:json.version;
+  if(typeof tag!=='string'||compare(tag,'0')===null)return null;
+  const version=tag.replace(/^v/i,'');
+  let url,hash,name;
+  if(source.repo){
+    if(!Array.isArray(json.assets))return null;
+    const candidates=json.assets.filter(a=>a&&typeof a.name==='string'&&/^[\w.+-]+\.dylib$/i.test(a.name));
+    const stem=binding.asset||source.repo.split('/')[1];
+    const matches=candidates.filter(a=>[stem+'.dylib',stem+'_v'+version+'.dylib',stem+'-'+version+'.dylib',stem+'-v'+version+'.dylib'].includes(a.name));
+    if(matches.length!==1)return null;
+    const a=matches[0];
+    name=a.name;url=a.browser_download_url;hash=a.digest;
+    if(typeof url!=='string'||url.toLowerCase()!==('https://github.com/'+source.repo+'/releases/download/'+tag+'/'+name).toLowerCase())return null;
+    if(typeof hash!=='string'||!hash.startsWith('sha256:'))return null;
+    hash=hash.slice(7);
+  }else{
+    url=json.downloadURL;hash=json.sha256;
+    if(typeof url!=='string'||!/^https:\/\/[a-z0-9.-]+\/[^\s?#]*\.dylib$/i.test(url))return null;
+    name=url.split('/').pop();
+  }
+  if(typeof hash!=='string'||!/^[a-f0-9]{64}$/i.test(hash))return null;
+  return {version,name,url,hash:hash.toLowerCase(),newer:compare(version,binding.version)===1,
+    notes:typeof json.body==='string'?json.body.slice(0,12000):''};
+}
+if(typeof module!=='undefined')Object.assign(module.exports,{moduleSource,moduleRelease});

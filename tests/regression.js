@@ -148,3 +148,57 @@ test('exact nonnumeric version finishes a manual install without guessing prerel
   assert.equal(step({active,disk:{[a.id]:'2.0-beta.2'}}),'wait');
   assert.equal(step({active,disk:{},expired:true}),'timeout');
 });
+const {transferStep,transferLabel}=require('../src/core');
+test('download UI handles missing size, partial and completed downloads',()=>{
+  assert.match(transferLabel('Coop',6600000,15100000),/Coop  43%/);
+  assert.match(transferLabel('Coop',6600000,-1),/6.6 MB/);
+  assert.match(transferLabel('Coop',31,30),/100%/);
+  assert.match(transferLabel('Coop',0,30),/0%/);
+});
+test('aborted native replacement stops the queue and permits retry',()=>{
+  assert.equal(transferStep('native',true,false,false),'stopped');
+  assert.equal(step({active:null,head:a}),'start');
+  assert.equal(transferStep('native',true,true,false),'complete');
+});
+test('version on disk alone cannot advance before the host returns',()=>{
+  for(const phase of ['download','ready','native']){
+    assert.equal(transferStep(phase,false,true,false),'wait');
+    assert.equal(transferStep(phase,false,false,true),'timeout');
+  }
+  assert.equal(transferStep('native',true,false,true),'stopped');
+});
+const {moduleSource,moduleRelease}=require('../src/core');
+const repo='Kan9e/LCGridLayout';
+const binding={source:repo,version:'0.0.5'};
+const hash='a'.repeat(64);
+const asset=name=>({name,digest:'sha256:'+hash,browser_download_url:'https://github.com/'+repo+'/releases/download/v0.0.6/'+name});
+const grid=asset('LCGridLayout_v0.0.6.dylib');
+const release={tag_name:'v0.0.6',assets:[asset('LCGridLayout-source.zip'),grid,asset('Other.dylib')],body:'notes'};
+test('module sources normalize GitHub and reject unsafe URLs',()=>{
+  assert.deepEqual(moduleSource('https://github.com/'+repo+'/'),moduleSource(repo));
+  for(const s of ['../..','foo/bar/more','https://example.com/a.dylib','http://a.com/a.json','https://user@host/a.json',''])assert.equal(moduleSource(s),null);
+});
+test('module versioned asset and stable version check',()=>{
+  const r=moduleRelease(binding,release);
+  assert.equal(r.url,grid.browser_download_url);
+  assert.equal(r.notes,'notes');
+  assert.equal(r.newer,true);
+  for(const version of ['0.0.6','0.0.7','0.1','unknown'])assert.equal(moduleRelease({...binding,version},release).newer,false);
+});
+test('self update uses exact dylib and source',()=>{
+  const source='DeraDream/LCAppUpdater';
+  const file={name:'LCAppUpdater.dylib',digest:'sha256:'+hash,browser_download_url:'https://github.com/'+source+'/releases/download/v0.1.4/LCAppUpdater.dylib'};
+  assert.equal(moduleRelease({source,version:'0.1.3'},{tag_name:'v0.1.4',assets:[file]}).newer,true);
+  assert.equal(moduleRelease(binding,{tag_name:'v0.1.4',assets:[file]}),null);
+});
+test('no pre-release, ambiguous, renamed, missing hash or wrong origin',()=>{
+  for(const fields of [{prerelease:true},{draft:true},{tag_name:'v0.0.6-beta'},{assets:[]},{assets:[grid,grid]},{assets:[asset('Other.dylib')]},{assets:[{...grid,digest:null}]},{assets:[{...grid,browser_download_url:'https://example.com/LCGridLayout_v0.0.6.dylib'}]}])
+    assert.equal(moduleRelease(binding,{...release,...fields}),null);
+});
+test('custom manifest requires numeric version, HTTPS library and SHA256',()=>{
+  const bind={source:'https://example.com/latest.json',version:'1.9'};
+  const manifest={version:'1.10',downloadURL:'https://example.com/Plugin.dylib',sha256:hash};
+  assert.equal(moduleRelease(bind,manifest).newer,true);
+  for(const fields of [{sha256:'a'},{version:'nightly'},{downloadURL:'http://example.com/a.dylib'},{downloadURL:'https://example.com/a.ipa'}])
+    assert.equal(moduleRelease(bind,{...manifest,...fields}),null);
+});

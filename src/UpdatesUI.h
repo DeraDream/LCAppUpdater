@@ -35,7 +35,7 @@
 -(void)updateOne:(UIButton *)button {[self submit:@[self.items[button.tag]]];}
 -(NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {return self.items.count;}
 -(NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return @"请核对下载域名，替换时选择原应用。重要数据请先备份。";
+    return @"请核对下载域名，覆盖时选择原应用的 .app 项。重要数据请先备份。";
 }
 -(UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[table dequeueReusableCellWithIdentifier:@"update"];
@@ -66,6 +66,7 @@
 
 @interface LCUUpdateRow : UIButton
 @property(strong) UILabel *caption;
+@property(strong) UIProgressView *progress;
 @end
 @implementation LCUUpdateRow
 -(instancetype)initWithFrame:(CGRect)frame {
@@ -78,11 +79,19 @@
         _caption.lineBreakMode=NSLineBreakByTruncatingMiddle;
         _caption.translatesAutoresizingMaskIntoConstraints=NO;
         [self addSubview:_caption];
+        _progress=[[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+        _progress.userInteractionEnabled=NO;
+        _progress.hidden=YES;
+        _progress.translatesAutoresizingMaskIntoConstraints=NO;
+        [self addSubview:_progress];
         UIImageView *arrow=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold]]];
         arrow.tintColor=UIColor.tertiaryLabelColor;
         arrow.translatesAutoresizingMaskIntoConstraints=NO;
         [self addSubview:arrow];
         [NSLayoutConstraint activateConstraints:@[
+            [_progress.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
+            [_progress.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16],
+            [_progress.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-1],
             [_caption.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
             [_caption.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
             [_caption.trailingAnchor constraintEqualToAnchor:arrow.leadingAnchor constant:-8],

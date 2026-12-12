@@ -6,7 +6,15 @@
 
 @protocol LCUModuleSigner
 +(NSProgress *)signFilesWithURLs:(NSArray *)urls completionHandler:(void (^)(BOOL,NSError *))handler;
++(NSProgress *)signFilesWithZSignWithURLs:(NSArray *)urls completionHandler:(void (^)(BOOL,NSError *))handler;
 @end
+
+static SEL LCUSigningSelector(Class cls){
+    SEL current=@selector(signFilesWithURLs:completionHandler:);
+    SEL legacy=@selector(signFilesWithZSignWithURLs:completionHandler:);
+    if([cls respondsToSelector:current])return current;
+    return [cls respondsToSelector:legacy]?legacy:NULL;
+}
 
 static NSString *LCUHash(NSData *data){
     if(!data.length||data.length>64*1024*1024)return nil;
@@ -127,7 +135,8 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
     if(!candidate){result(@"需要适用于本机系统的 arm64 iOS 动态库。");return;}
     if(operation==LCUUpgrade&&[candidate[@"uuid"] isEqual:module[@"uuid"]]){result(@"该文件与当前模块的构建标识相同。");return;}
     Class<LCUModuleSigner> signer=(id)NSClassFromString(@"LCUtils");
-    if(![(id)signer respondsToSelector:@selector(signFilesWithURLs:completionHandler:)]){
+    SEL selector=LCUSigningSelector(signer);
+    if(!selector){
         result(@"当前 LiveContainer 没有可用的模块签名接口。");return;
     }
     NSURL *stage=[LCUModuleStore() URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".dylib"]];
@@ -140,7 +149,7 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
         [fm removeItemAtURL:stage error:NULL];
         result(error);
     };
-    [signer signFilesWithURLs:@[stage] completionHandler:^(BOOL ok,NSError *error){
+    void (^completion)(BOOL,NSError *)=^(BOOL ok,NSError *error){
         if(!ok||error){finish(error.localizedDescription?:@"签名失败，请检查 LiveContainer 证书。");return;}
         NSData *signedFile=LCUModuleData(stage);
         NSDictionary *checked=LCUInspect(signedFile);
@@ -169,5 +178,9 @@ static void LCUInstallModule(NSDictionary *module,NSDictionary *binding,NSData *
         if(binding.count)[defaults setObject:binding forKey:LCUBindingKey(checked[@"uuid"])];
         [defaults setObject:module[@"hash"] forKey:[@"LCU.previous." stringByAppendingString:checked[@"uuid"]]];
         result(nil);
-    }];
+    };
+    if(selector==@selector(signFilesWithURLs:completionHandler:))
+        [signer signFilesWithURLs:@[stage] completionHandler:completion];
+    else
+        [signer signFilesWithZSignWithURLs:@[stage] completionHandler:completion];
 }

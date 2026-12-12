@@ -66,7 +66,8 @@
 }
 -(void)observeHostSigning {
     Class cls=NSClassFromString(@"LCUtils");
-    SEL sel=@selector(signFilesWithURLs:completionHandler:);
+    SEL sel=LCUSigningSelector(cls);
+    if(!sel)return;
     Method method=class_getClassMethod(cls,sel);
     if(!method||method_getNumberOfArguments(method)!=4)return;
     char type[64];

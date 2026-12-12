@@ -1,6 +1,8 @@
 #import "ModuleFiles.h"
+#import <signal.h>
+#import <unistd.h>
 
-@interface LCUModuleManager : UITableViewController
+@interface LCUModuleManager : UITableViewController <UIGestureRecognizerDelegate>
 @property(strong) JSContext *js;
 @property(copy) NSArray *modules;
 @property(strong) NSMutableDictionary *releases,*states;
@@ -8,7 +10,8 @@
 @property(strong) NSUUID *generation;
 @property BOOL applying;
 @property(atomic) BOOL onTweaksPage;
-@property NSUInteger nativeJobs;
+@property NSUInteger nativeJobs,nativeStarts,startsAtTouch,tapTicket;
+@property(strong) UITapGestureRecognizer *signTap;
 @property(weak) UIView *notice;
 @property NSTimeInterval lastScan;
 @end
@@ -64,6 +67,60 @@
         [UIView animateWithDuration:0.2 animations:^{panel.alpha=0;} completion:^(BOOL finished){[panel removeFromSuperview];}];
     });
 }
+// Observe the toolbar tap without replacing the SwiftUI button or signing twice.
+-(void)trackSignButtonIn:(UIWindow *)window {
+    if(self.signTap.view==window)return;
+    [self.signTap.view removeGestureRecognizer:self.signTap];
+    if(!window)return;
+    if(!self.signTap){
+        self.signTap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(nativeSignTapped:)];
+        self.signTap.delegate=self;
+        self.signTap.cancelsTouchesInView=NO;
+        self.signTap.delaysTouchesEnded=NO;
+    }
+    [window addGestureRecognizer:self.signTap];
+}
+-(BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if(g!=self.signTap||!self.onTweaksPage||self.entry.window.rootViewController.presentedViewController)return NO;
+    NSString *localized=[NSBundle.mainBundle localizedStringForKey:@"sign" value:@"Sign" table:nil];
+    BOOL sign=NO;
+    for(UIView *v=touch.view;v;v=v.superview){
+        if([v isKindOfClass:UINavigationBar.class]){
+            if(sign)self.startsAtTouch=self.nativeStarts;
+            return sign;
+        }
+        NSString *label=v.accessibilityLabel;
+        if([label isEqual:localized]||[label isEqual:@"签名"]||[label isEqual:@"簽名"]||[label.lowercaseString isEqual:@"sign"])sign=YES;
+    }
+    return NO;
+}
+-(BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return g==self.signTap;
+}
+-(void)nativeSignTapped:(UITapGestureRecognizer *)tap {
+    NSUInteger starts=self.startsAtTouch,ticket=++self.tapTicket;
+    if(self.nativeStarts!=starts||self.nativeJobs)return;
+    [self showSigningNotice:@"已请求宿主签名…" color:UIColor.labelColor duration:2];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if(self.onTweaksPage&&self.tapTicket==ticket&&self.nativeStarts==starts)
+            [self showSigningNotice:@"尚未收到签名回调，请检查目录中的模块和宿主证书。" color:UIColor.labelColor duration:4];
+    });
+}
+-(void)nativeSignResult:(NSString *)text success:(BOOL)ok {
+    if(!self.onTweaksPage)return;
+    UIViewController *host=self.entry.window.rootViewController;
+    if(!host||host.presentedViewController){
+        [self showSigningNotice:text color:ok?UIColor.labelColor:UIColor.systemRedColor duration:5];
+        return;
+    }
+    [self.notice removeFromSuperview];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:ok?@"模块签名完成":@"模块签名失败" message:text preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭 App" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){
+        kill(getpid(),SIGKILL);
+    }]];
+    [host presentViewController:alert animated:YES completion:nil];
+}
 -(void)observeHostSigning {
     Class cls=NSClassFromString(@"LCUtils");
     SEL sel=LCUSigningSelector(cls);
@@ -85,9 +142,9 @@
         LCUModuleManager *manager=weakSelf;
         BOOL observe=manager.onTweaksPage&&callback&&urls.count>0;
         if(observe){
-            NSString *prefix=[LCUModuleFolder().standardizedURL.path stringByAppendingString:@"/"];
+            NSString *prefix=[LCUModuleFolder().URLByResolvingSymlinksInPath.standardizedURL.path stringByAppendingString:@"/"];
             for(NSURL *file in urls){
-                if(![file isKindOfClass:NSURL.class]||!file.isFileURL||![file.standardizedURL.path hasPrefix:prefix]){
+                if(![file isKindOfClass:NSURL.class]||!file.isFileURL||![file.URLByResolvingSymlinksInPath.standardizedURL.path hasPrefix:prefix]){
                     observe=NO;break;
                 }
             }
@@ -96,6 +153,7 @@
         if(!observe)return original(owner,sel,urls,callback);
         NSUInteger count=urls.count;
         dispatch_async(dispatch_get_main_queue(),^{
+            manager.nativeStarts++;
             manager.nativeJobs++;
             manager.entry.enabled=NO;
             [manager showSigningNotice:[NSString stringWithFormat:@"正在签名 %lu 个模块…",(unsigned long)count] color:UIColor.labelColor duration:0];
@@ -109,9 +167,9 @@
                 manager.lastScan=0;
                 if(ok&&!error){
                     NSString *text=[NSString stringWithFormat:@"✓ 已签名 %lu 个模块\n请完全退出并重新打开 LiveContainer 使签名生效。",(unsigned long)count];
-                    [manager showSigningNotice:text color:UIColor.labelColor duration:5];
+                    [manager nativeSignResult:text success:YES];
                 }else{
-                    [manager showSigningNotice:@"签名失败，请检查证书和原生错误提示。" color:UIColor.systemRedColor duration:4];
+                    [manager nativeSignResult:error.localizedDescription?:@"请检查宿主证书和原生错误提示。" success:NO];
                 }
             });
         });
@@ -120,7 +178,8 @@
 }
 -(void)sync:(UITabBar *)bar {
     self.onTweaksPage=bar.window&&bar.items.count>=4&&bar.selectedItem==bar.items[2];
-    if(!self.onTweaksPage){[self.notice removeFromSuperview];[self.entry removeFromSuperview];return;}
+    [self trackSignButtonIn:self.onTweaksPage?bar.window:nil];
+    if(!self.onTweaksPage){self.tapTicket++;[self.notice removeFromSuperview];[self.entry removeFromSuperview];return;}
     UIView *host=bar.window.rootViewController.view;
     CGRect f=[bar convertRect:bar.bounds toView:host];
     CGFloat bottom=CGRectGetMinY(f);

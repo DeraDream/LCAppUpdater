@@ -11,6 +11,7 @@ jobs:
       - run: node --test tests/regression.js
       - run: cc -Wall -Werror tests/module_commands.c -o "$RUNNER_TEMP/check-modules" && "$RUNNER_TEMP/check-modules"
       - run: cc -Wall -Werror tests/package_cleanup.c -o "$RUNNER_TEMP/check-cleanup" && "$RUNNER_TEMP/check-cleanup"
+      - run: xcrun --sdk macosx clang -fobjc-arc -framework Foundation tests/module_list.m -o "$RUNNER_TEMP/check-module-list" && "$RUNNER_TEMP/check-module-list"
       - run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:

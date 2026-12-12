@@ -39,6 +39,7 @@ node --test tests/regression.js
 mkdir -p build/tests
 cc -Wall -Werror tests/module_commands.c -o build/tests/module_commands && build/tests/module_commands
 cc -Wall -Werror tests/package_cleanup.c -o build/tests/package_cleanup && build/tests/package_cleanup
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation tests/module_list.m -o build/tests/module_list && build/tests/module_list
 ```
 
 没有 Mac 时，可在自己的 fork 中运行 **Actions → LCAppUpdater → Run workflow**，成功后下载并解压 `LCAppUpdater` 构建产物。参见[构建脚本](build.sh)和 [macOS CI 配置](.github/workflows/build.yml)。CI 验证编译、签名结构和自动化测试，不代替设备上的加载与交互验证。
@@ -70,7 +71,9 @@ cc -Wall -Werror tests/package_cleanup.c -o build/tests/package_cleanup && build
 
 ## 模块更新
 
-打开「插件」页，点击下方的「模块更新」。在管理面板长按模块，可检查更新、查看日志、设置更新源或回退。原生长按菜单仍负责重命名和删除。首次进入会检查已绑定的模块，再次进入模块列表时，距上次检查满 5 分钟就会自动再查，也可手动刷新。检查和下载会访问相应发布者的服务器。
+打开「模块」（插件）根页即可查看版本，不再需要弹出半屏面板。可管理的模块右侧保留启停开关：平时显示「签名」，有新版时显示「更新」。长按可签名、检查更新、查看日志、设置更新源或回退。首次进入会检查已绑定模块；再次进入时沿用已有结果，距上次检查满 5 分钟则自动再查，也可下拉刷新。检查和下载会访问相应发布者的服务器。
+
+顶部保留宿主的全局签名和 ＋ 菜单。内置 TweakLoader 只读；文件夹、框架及其他无法管理的条目交给原生页面。点击列表末尾「原生管理」即可使用宿主的文件夹导航、重命名及删除等操作。切到其他标签再返回根页即可恢复新版列表；无法识别原生根页时不替换。
 
 - 首版管理 Documents/Tweaks 根目录的独立 arm64 iOS dylib，包含停用项。不处理 TweakLoader、框架、子目录、通用二进制和超过 64 MiB 的文件。
 - 兼容 LiveContainer 导入时产生的 44 和 28 字节路径记录。预置 LCAppUpdater 和 LCGridLayout 0.0.6 的已知构建 UUID。无法识别的第三方模块需填写已安装版本与 GitHub 的 owner/repo。默认匹配仓库名或自定义基础名加 .dylib，支持 _v1.2.3、-v1.2.3 和 -1.2.3 后缀。只接受最新正式版中的唯一匹配文件及 SHA-256。自己构建时，VERSION 指定 LCAppUpdater 的 Mach-O current_version。
@@ -82,5 +85,5 @@ cc -Wall -Werror tests/package_cleanup.c -o build/tests/package_cleanup && build
 ## 签名反馈与启动清理
 
 - 在原生「插件」页点击顶部签名图标时，插件观察 LiveContainer 对 Tweaks 目录的签名回调，显示进度，并在收到回调后弹窗报告结果；已有宿主弹窗时改用横幅，避免覆盖。结果弹窗中「确定」仅关闭提示，红色「关闭 App」立即终止当前 LiveContainer 进程。若识别到原生签名按钮的点按，但 2 秒内未观察到签名开始，只提示尚未收到回调，不判定成功或失败。此点按提示依赖宿主工具栏的辅助功能标签。
-- 「模块更新」半屏列表始终显示「签名」，仅有新版本时显示「更新」。签名按钮直接用当前证书重签该模块的临时副本，检查签名结构、UUID 和原文件摘要后再原子替换。不会改变版本、启用状态和上一版本回退记录。无法识别的文件会提示原因。
+- 模块行的「签名」按钮和长按菜单中的「签名」操作均使用当前证书重签该模块的临时副本，检查签名结构、UUID 和原文件摘要后再原子替换。不会改变版本、启用状态和上一版本回退记录。无法识别的文件会提示原因。
 - 宿主启动时只扫描 Documents/Inbox 和临时目录的第一层。仅清理启动前遗留、名称严格匹配 LCUpdater-大写UUIDv4.ipa 的普通单链接文件。不会递归删除文件夹、跟随符号链接或清理其他名称的 IPA。请勿将个人文件命名为这一保留格式。

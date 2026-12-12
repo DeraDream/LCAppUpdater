@@ -101,13 +101,31 @@ static NSDictionary *LCUBinding(NSDictionary *info,NSString *name){
         return @{@"source":@"DeraDream/LCAppUpdater",@"version":info[@"version"]};
     return nil;
 }
-static NSArray *LCUScanModules(void){
+static BOOL LCUToggleModule(NSURL *folder,NSDictionary *module,BOOL enabled){
+    NSString *name=module[@"name"],*base=LCUClassicName(name);
+    if(![module[@"uuid"] length]||![name isEqual:name.lastPathComponent]||[base hasPrefix:@"."]||
+       ![base.pathExtension.lowercaseString isEqual:@"dylib"]||[base.lowercaseString isEqual:@"tweakloader.dylib"]||
+       enabled!=[name hasSuffix:@".disabled"])return NO;
+    NSURL *file=[folder URLByAppendingPathComponent:name];
+    if(![file isEqual:module[@"file"]]||![LCUHash(LCUModuleData(file)) isEqual:module[@"hash"]])return NO;
+    NSURL *target=[folder URLByAppendingPathComponent:enabled?base:[base stringByAppendingString:@".disabled"]];
+    return renamex_np(file.fileSystemRepresentation,target.fileSystemRepresentation,RENAME_EXCL)==0;
+}
+static NSArray *LCUScanModules(NSURL *folder){
     NSMutableArray *list=[NSMutableArray new];
-    NSArray *names=[NSFileManager.defaultManager contentsOfDirectoryAtPath:LCUModuleFolder().path error:NULL];
+    NSArray *names=[NSFileManager.defaultManager contentsOfDirectoryAtPath:folder.path error:NULL];
+    if(!names)return nil; // An unreadable root must not replace a usable native page.
     for(NSString *name in [names sortedArrayUsingSelector:@selector(localizedStandardCompare:)]){
         NSString *base=LCUClassicName(name);
-        if([base hasPrefix:@"."]||![base.pathExtension.lowercaseString isEqual:@"dylib"]||[base.lowercaseString isEqual:@"tweakloader.dylib"])continue;
-        NSURL *file=[LCUModuleFolder() URLByAppendingPathComponent:name];
+        NSURL *file=[folder URLByAppendingPathComponent:name];
+        struct stat st;
+        BOOL exists=lstat(file.fileSystemRepresentation,&st)==0;
+        BOOL loader=[base.lowercaseString isEqual:@"tweakloader.dylib"];
+        if(loader||!exists||!S_ISREG(st.st_mode)||![base.pathExtension.lowercaseString isEqual:@"dylib"]||[base hasPrefix:@"."]){
+            NSString *kind=loader?@"内置加载器":(exists&&S_ISDIR(st.st_mode)?@"文件夹 · 原生管理":@"原生管理");
+            [list addObject:@{@"name":name,@"kind":kind}];
+            continue;
+        }
         NSData *data=LCUModuleData(file);
         NSString *reason=nil;
         NSDictionary *info=LCUReadInfo(data,&reason);

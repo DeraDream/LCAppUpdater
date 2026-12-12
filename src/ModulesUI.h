@@ -2,11 +2,29 @@
 #import <signal.h>
 #import <unistd.h>
 
+// Match the visible native root title, not just the tab index (which also matches subfolders).
+static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
+    if(view.hidden||view.alpha<0.01)return nil;
+    if([view isKindOfClass:UINavigationBar.class]){
+        UINavigationBar *nav=(id)view;
+        return !nav.backItem&&title.length&&[nav.topItem.title isEqual:title]?nav:nil;
+    }
+    for(UIView *child in view.subviews){
+        UINavigationBar *found=LCUModuleRootBar(child,title);
+        if(found)return found;
+    }
+    return nil;
+}
+
 @interface LCUModuleManager : UITableViewController <UIGestureRecognizerDelegate>
 @property(strong) JSContext *js;
 @property(copy) NSArray *modules;
-@property(strong) NSMutableDictionary *releases,*states;
-@property(strong) UIButton *entry;
+@property(strong) NSMutableDictionary *releases,*states,*checks;
+@property(weak) UIWindow *moduleWindow;
+@property(weak) UINavigationBar *rootBar;
+@property BOOL nativeMode,lockedBar,barWasEnabled,scanning;
+@property(copy) NSDictionary *deferredResult;
+@property struct timespec directoryStamp;
 @property(strong) NSUUID *generation;
 @property BOOL applying;
 @property(atomic) BOOL onTweaksPage;
@@ -21,21 +39,15 @@
     if((self=[super initWithStyle:UITableViewStyleInsetGrouped])){
         _js=js;
         [self observeHostSigning];
+        _checks=[NSMutableDictionary new];
         _states=[NSMutableDictionary new];
         _releases=[NSMutableDictionary new];
-        UIButtonConfiguration *c=[UIButtonConfiguration filledButtonConfiguration];
-        c.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
-        c.image=[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-        c.imagePadding=5;
-        c.title=@"模块更新";
-        _entry=[UIButton buttonWithConfiguration:c primaryAction:nil];
-        [_entry addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
     }
     return self;
 }
 -(void)showSigningNotice:(NSString *)text color:(UIColor *)color duration:(NSTimeInterval)duration {
     [self.notice removeFromSuperview];
-    UIWindow *w=self.entry.window;
+    UIWindow *w=self.moduleWindow;
     if(!w)return;
     UIVisualEffectView *panel=[[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
     self.notice=panel;
@@ -81,7 +93,7 @@
     [window addGestureRecognizer:self.signTap];
 }
 -(BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
-    if(g!=self.signTap||!self.onTweaksPage||self.entry.window.rootViewController.presentedViewController)return NO;
+    if(g!=self.signTap||!self.onTweaksPage||self.moduleWindow.rootViewController.presentedViewController)return NO;
     NSString *localized=[NSBundle.mainBundle localizedStringForKey:@"sign" value:@"Sign" table:nil];
     BOOL sign=NO;
     for(UIView *v=touch.view;v;v=v.superview){
@@ -108,7 +120,7 @@
 }
 -(void)nativeSignResult:(NSString *)text success:(BOOL)ok {
     if(!self.onTweaksPage)return;
-    UIViewController *host=self.entry.window.rootViewController;
+    UIViewController *host=self.moduleWindow.rootViewController;
     if(!host||host.presentedViewController){
         [self showSigningNotice:text color:ok?UIColor.labelColor:UIColor.systemRedColor duration:5];
         return;
@@ -158,7 +170,7 @@
         dispatch_async(dispatch_get_main_queue(),^{
             manager.nativeStarts++;
             manager.nativeJobs++;
-            manager.entry.enabled=NO;
+            [manager updateControls];
             [manager showSigningNotice:[NSString stringWithFormat:@"正在签名 %lu 个模块…",(unsigned long)count] color:UIColor.labelColor duration:0];
         });
         return original(owner,sel,urls,^(BOOL ok,NSError *error){
@@ -166,8 +178,9 @@
             dispatch_async(dispatch_get_main_queue(),^{
                 if(manager.nativeJobs)manager.nativeJobs--;
                 if(manager.nativeJobs)return;
-                manager.entry.enabled=YES;
+                [manager updateControls];
                 manager.lastScan=0;
+                if(manager.parentViewController)[manager reloadModules];
                 if(ok&&!error){
                     NSString *text=[NSString stringWithFormat:@"✓ 已签名 %lu 个模块\n请完全退出并重新打开 LiveContainer 使签名生效。",(unsigned long)count];
                     [manager nativeSignResult:text success:YES];
@@ -179,65 +192,108 @@
     });
     class_replaceMethod(object_getClass(cls),sel,observer,method_getTypeEncoding(method));
 }
+-(void)unlockBar {
+    if(self.lockedBar)self.rootBar.userInteractionEnabled=self.barWasEnabled;
+    self.lockedBar=NO;
+}
+-(void)updateControls {
+    BOOL busy=self.applying||self.nativeJobs;
+    self.viewIfLoaded.userInteractionEnabled=!busy;
+    if(busy&&self.rootBar&&!self.lockedBar){
+        self.barWasEnabled=self.rootBar.userInteractionEnabled;
+        self.rootBar.userInteractionEnabled=NO;
+        self.lockedBar=YES;
+    }else if(!busy)[self unlockBar];
+}
+-(void)detachList {
+    [self unlockBar];
+    self.rootBar=nil;
+    if(!self.parentViewController)return;
+    [self willMoveToParentViewController:nil];
+    [self.view removeFromSuperview];
+    [self removeFromParentViewController];
+}
+-(void)nativeManagement {
+    if(self.applying||self.nativeJobs)return;
+    self.nativeMode=YES;
+    [self detachList];
+}
 -(void)sync:(UITabBar *)bar {
     self.onTweaksPage=bar.window&&bar.items.count>=4&&bar.selectedItem==bar.items[2];
-    [self trackSignButtonIn:self.onTweaksPage?bar.window:nil];
-    if(!self.onTweaksPage){self.tapTicket++;[self.notice removeFromSuperview];[self.entry removeFromSuperview];return;}
-    UIView *host=bar.window.rootViewController.view;
-    CGRect f=[bar convertRect:bar.bounds toView:host];
-    CGFloat bottom=CGRectGetMinY(f);
-    if(bottom<100||bottom>host.bounds.size.height)bottom=host.bounds.size.height-host.safeAreaInsets.bottom-62;
-    self.entry.frame=CGRectMake(host.bounds.size.width-154,bottom-49,138,40);
-    if(self.entry.superview!=host){
-        [host addSubview:self.entry];
-        if(!self.applying&&(!self.modules||NSProcessInfo.processInfo.systemUptime-self.lastScan>=5*60))[self reloadModules];
+    self.moduleWindow=self.onTweaksPage?bar.window:nil;
+    [self trackSignButtonIn:self.moduleWindow];
+    if(!self.onTweaksPage){self.nativeMode=NO;self.tapTicket++;[self.notice removeFromSuperview];[self detachList];return;}
+    UIViewController *host=bar.window.rootViewController;
+    if(self.nativeMode||host.presentedViewController)return;
+    UINavigationBar *nav=LCUModuleRootBar(host.view,bar.selectedItem.title);
+    if(!nav){[self detachList];return;}
+    CGRect n=[nav convertRect:nav.bounds toView:host.view],t=[bar convertRect:bar.bounds toView:host.view];
+    CGFloat y=CGRectGetMaxY(n),height=CGRectGetMinY(t)-y;
+    if(!CGRectIntersectsRect(n,host.view.bounds)||height<100){[self detachList];return;}
+    if(self.parentViewController&&self.parentViewController!=host)[self detachList];
+    if(self.rootBar!=nav){[self unlockBar];self.rootBar=nav;}
+    BOOL entering=self.parentViewController!=host;
+    if(entering){[host addChildViewController:self];[host.view addSubview:self.view];[self didMoveToParentViewController:host];}
+    self.view.frame=CGRectMake(0,y,CGRectGetWidth(host.view.bounds),height);
+    [self updateControls];
+    struct stat st;
+    struct timespec stamp={0,0};
+    if(!stat(LCUModuleFolder().fileSystemRepresentation,&st))stamp=st.st_mtimespec;
+    BOOL changed=stamp.tv_sec!=self.directoryStamp.tv_sec||stamp.tv_nsec!=self.directoryStamp.tv_nsec;
+    if(!self.applying&&!self.nativeJobs&&!self.scanning&&(entering||changed)){
+        self.directoryStamp=stamp;
+        [self scanChecking:!self.modules||(entering&&NSProcessInfo.processInfo.systemUptime-self.lastScan>=5*60)];
     }
-}
--(void)open {
-    UIViewController *host=self.entry.window.rootViewController;
-    if(!host||host.presentedViewController||self.parentViewController)return;
-    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:self];
-    nav.modalPresentationStyle=UIModalPresentationPageSheet;
-    nav.sheetPresentationController.detents=@[[UISheetPresentationControllerDetent mediumDetent],[UISheetPresentationControllerDetent largeDetent]];
-    nav.sheetPresentationController.prefersGrabberVisible=YES;
-    [self.notice removeFromSuperview];
-    [host presentViewController:nav animated:YES completion:nil];
-    if(!self.applying&&NSProcessInfo.processInfo.systemUptime-self.lastScan>10)[self reloadModules];
+    [self showDeferredResult];
 }
 -(void)viewDidLoad {
     [super viewDidLoad];
-    self.title=@"模块更新";
-    self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadModules)];
-    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(close)];
     self.tableView.rowHeight=UITableViewAutomaticDimension;
+    self.tableView.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    self.refreshControl=[UIRefreshControl new];
+    [self.refreshControl addTarget:self action:@selector(reloadModules) forControlEvents:UIControlEventValueChanged];
+    UIButton *native=[UIButton buttonWithType:UIButtonTypeSystem];
+    [native setTitle:@"原生管理（文件夹、重命名、删除）" forState:UIControlStateNormal];
+    [native addTarget:self action:@selector(nativeManagement) forControlEvents:UIControlEventTouchUpInside];
+    native.frame=CGRectMake(0,0,300,48);
+    self.tableView.tableFooterView=native;
 }
--(void)close {if(!self.applying)[self dismissViewControllerAnimated:YES completion:nil];}
 -(void)message:(NSString *)title text:(NSString *)text {
     UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:text preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
 }
 -(void)render {
-    NSUInteger count=0;
-    for(NSDictionary *r in self.releases.allValues)if([r[@"newer"] boolValue])count++;
-    UIButtonConfiguration *c=self.entry.configuration;
-    c.title=count?[NSString stringWithFormat:@"模块更新 %lu",(unsigned long)count]:@"模块更新";
-    self.entry.configuration=c;
     if(self.isViewLoaded)[self.tableView reloadData];
 }
 -(void)reloadModules {
-    if(self.applying)return;
-    self.lastScan=NSProcessInfo.processInfo.systemUptime;
+    [self scanChecking:YES];
+}
+-(void)scanChecking:(BOOL)check {
+    if(self.applying||self.nativeJobs)return;
+    if(check)self.lastScan=NSProcessInfo.processInfo.systemUptime;
+    self.scanning=YES;
     NSUUID *gen=NSUUID.UUID;
     self.generation=gen;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
-        NSArray *list=LCUScanModules();
+        NSArray *list=LCUScanModules(LCUModuleFolder());
         dispatch_async(dispatch_get_main_queue(),^{
             if(self.generation!=gen||self.applying)return;
+            self.scanning=NO;
+            [self.refreshControl endRefreshing];
+            if(!list){[self nativeManagement];return;}
+            NSArray *previous=self.modules;
             self.modules=list;
-            [self.states removeAllObjects];
-            [self.releases removeAllObjects];
-            for(NSDictionary *m in list)if([m[@"binding"] count])[self check:m];
+            NSDictionary *states=self.states.copy,*releases=self.releases.copy;
+            [self.states removeAllObjects];[self.releases removeAllObjects];
+            for(NSDictionary *m in list){
+                if(![m[@"binding"] count])continue;
+                NSString *name=m[@"name"];
+                if(!check&&[previous containsObject:m]&&states[name]){
+                    self.states[name]=states[name];
+                    if(releases[name])self.releases[name]=releases[name];
+                }else [self check:m];
+            }
             [self render];
         });
     });
@@ -251,14 +307,17 @@
     if(!url)return;
     self.states[name]=@"检查中…";
     [self.releases removeObjectForKey:name];
-    NSUUID *gen=self.generation;
+    NSUUID *ticket=NSUUID.UUID;
+    self.checks[name]=ticket;
     NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
     [request setValue:@"LCAppUpdater" forHTTPHeaderField:@"User-Agent"];
     [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data,NSURLResponse *response,NSError *err){
         BOOL ok=!err&&[response.URL.scheme isEqual:@"https"]&&[(NSHTTPURLResponse *)response statusCode]==200&&data.length&&data.length<2000000;
         id json=ok?[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]:nil;
         dispatch_async(dispatch_get_main_queue(),^{
-            if(gen!=self.generation)return;
+            if(self.checks[name]!=ticket)return;
+            [self.checks removeObjectForKey:name];
+            if(![self.modules containsObject:m])return;
             JSValue *release=[self.js[@"moduleRelease"] callWithArguments:@[binding,json?:NSNull.null]];
             NSDictionary *item=release.isObject?[release toDictionary]:nil;
             if(item)self.releases[name]=item;
@@ -269,7 +328,8 @@
 }
 -(NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {return self.modules.count;}
 -(NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    return self.modules.count?@"仅检查全局 Tweaks 中的独立 dylib。长按管理更新源、查看日志或回退。模块能访问宿主数据，请只绑定信任的发布者。更新后须完全退出并重启。":@"未发现全局 dylib 模块。";
+    if(!self.modules)return @"正在读取全局模块…";
+    return self.modules.count?@"下拉检查更新，长按管理更新源、查看日志或回退。请只绑定信任的发布者。更新后须完全退出并重启。":@"全局模块目录为空。";
 }
 -(UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[table dequeueReusableCellWithIdentifier:@"module"];
@@ -277,19 +337,29 @@
     NSDictionary *m=self.modules[path.row];
     NSString *name=m[@"name"];
     UIListContentConfiguration *content=[UIListContentConfiguration subtitleCellConfiguration];
-    content.text=LCUClassicName(name).stringByDeletingPathExtension;
+    content.text=m[@"kind"]?name:LCUClassicName(name).stringByDeletingPathExtension;
+    content.textProperties.numberOfLines=1;
     content.image=[UIImage systemImageNamed:@"puzzlepiece.extension"];
     NSString *state=self.states[name]?:([m[@"uuid"] length]?@"设置更新源":m[@"problem"]);
     content.secondaryText=[NSString stringWithFormat:@"%@%@ %@",[name hasSuffix:@".disabled"]?@"已停用 · ":@"",m[@"binding"][@"version"]?:@"",state];
     content.secondaryTextProperties.color=UIColor.secondaryLabelColor;
     content.secondaryTextProperties.numberOfLines=0;
+    cell.accessoryView=nil;
+    if(m[@"kind"]){
+        content.secondaryText=m[@"kind"];
+        cell.contentConfiguration=content;
+        cell.selectionStyle=[m[@"kind"] isEqual:@"内置加载器"]?UITableViewCellSelectionStyleNone:UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
+    cell.selectionStyle=UITableViewCellSelectionStyleDefault;
     cell.contentConfiguration=content;
     UIStackView *buttons=[UIStackView new];
     buttons.spacing=6;
     buttons.alignment=UIStackViewAlignmentCenter;
     BOOL newer=[self.releases[name][@"newer"] boolValue];
-    for(NSString *title in (newer?@[@"更新",@"签名"]:@[@"签名"])){
-        BOOL sign=[title isEqual:@"签名"];
+    if([m[@"uuid"] length]){
+        NSString *title=newer?@"更新":@"签名";
+        BOOL sign=!newer;
         UIButtonConfiguration *style=sign?[UIButtonConfiguration tintedButtonConfiguration]:[UIButtonConfiguration filledButtonConfiguration];
         style.title=title;
         style.buttonSize=UIButtonConfigurationSizeSmall;
@@ -301,10 +371,36 @@
         [button addTarget:self action:sign?@selector(resignModule:):@selector(update:) forControlEvents:UIControlEventTouchUpInside];
         [buttons addArrangedSubview:button];
     }
+    if([m[@"uuid"] length]){
+        UISwitch *toggle=[UISwitch new];
+        toggle.on=![name hasSuffix:@".disabled"];
+        toggle.tag=path.row;
+        toggle.accessibilityLabel=[NSString stringWithFormat:@"启用 %@",content.text];
+        [toggle addTarget:self action:@selector(toggleModule:) forControlEvents:UIControlEventValueChanged];
+        [buttons addArrangedSubview:toggle];
+    }
     CGSize size=[buttons systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
     buttons.frame=CGRectMake(0,0,ceil(size.width),MAX(36,ceil(size.height)));
     cell.accessoryView=buttons;
     return cell;
+}
+-(void)toggleModule:(UISwitch *)sender {
+    if(self.applying||self.nativeJobs||sender.tag<0||(NSUInteger)sender.tag>=self.modules.count){[self render];return;}
+    NSDictionary *m=self.modules[sender.tag];
+    BOOL enabled=sender.on;
+    self.applying=YES;
+    self.generation=NSUUID.UUID;
+    [self updateControls];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        // Never overwrite an existing enabled/disabled sibling or rename a changed module.
+        BOOL ok=LCUToggleModule(LCUModuleFolder(),m,enabled);
+        dispatch_async(dispatch_get_main_queue(),^{
+            self.applying=NO;
+            [self updateControls];
+            [self scanChecking:NO];
+            if(!ok){self.deferredResult=@{@"title":@"未更改启停状态",@"text":@"模块已变化、同名文件已存在或文件不可写。"};[self showDeferredResult];}
+        });
+    });
 }
 -(void)configure:(NSDictionary *)m {
     NSDictionary *binding=m[@"binding"];
@@ -346,7 +442,10 @@
 -(void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     NSDictionary *m=self.modules[path.row];
-    if(![m[@"uuid"] length])return;
+    if(![m[@"uuid"] length]){
+        if(![m[@"kind"] isEqual:@"内置加载器"])[self nativeManagement];
+        return;
+    }
     if(![m[@"binding"] count]){[self configure:m];return;}
     NSDictionary *r=self.releases[m[@"name"]];
     if([r[@"newer"] boolValue])[self ask:m rollback:NO];
@@ -364,7 +463,11 @@
     v.textContainerInset=UIEdgeInsetsMake(18,12,18,12);
     v.text=[release[@"notes"] length]?release[@"notes"]:@"发布者没有提供更新日志。";
     vc.view=v;
-    [self.navigationController pushViewController:vc animated:YES];
+    vc.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeNotes)];
+    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:vc] animated:YES completion:nil];
+}
+-(void)closeNotes {
+    [self.presentedViewController dismissViewControllerAnimated:YES completion:nil];
 }
 -(UIContextMenuConfiguration *)tableView:(UITableView *)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
     NSDictionary *m=self.modules[path.row];
@@ -372,6 +475,7 @@
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestions){
         NSMutableArray *actions=[NSMutableArray new];
         NSDictionary *r=self.releases[m[@"name"]];
+        [actions addObject:[UIAction actionWithTitle:@"签名" image:[UIImage systemImageNamed:@"signature"] identifier:nil handler:^(UIAction *action){[self apply:m release:nil rollback:NO];}]];
         if([m[@"binding"] count])[actions addObject:[UIAction actionWithTitle:@"检查更新" image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:nil handler:^(UIAction *action){[self check:m];[self render];}]];
         if([r[@"newer"] boolValue])[actions addObject:[UIAction actionWithTitle:@"立即更新" image:[UIImage systemImageNamed:@"arrow.down.circle"] identifier:nil handler:^(UIAction *action){[self ask:m rollback:NO];}]];
         if(r)[actions addObject:[UIAction actionWithTitle:@"更新日志" image:[UIImage systemImageNamed:@"doc.text"] identifier:nil handler:^(UIAction *action){[self notes:m];}]];
@@ -392,31 +496,33 @@
     }]];
     [self presentViewController:a animated:YES completion:nil];
 }
+-(void)showDeferredResult {
+    NSDictionary *r=self.deferredResult;
+    if(!r||!self.parentViewController||!self.viewIfLoaded.window||self.presentedViewController||self.moduleWindow.rootViewController.presentedViewController)return;
+    self.deferredResult=nil;
+    if([r[@"sign"] boolValue])[self presentSigningResultFrom:self title:r[@"title"] text:r[@"text"]];
+    else [self message:r[@"title"] text:r[@"text"]];
+}
 -(void)apply:(NSDictionary *)m release:(NSDictionary *)release rollback:(BOOL)rollback {
-    if(self.applying)return;
+    if(self.applying||self.nativeJobs||![self.modules containsObject:m])return;
     BOOL resign=!rollback&&!release;
     self.applying=YES;
     self.generation=NSUUID.UUID;
-    self.navigationController.modalInPresentation=YES;
-    self.navigationItem.leftBarButtonItem.enabled=NO;
-    self.navigationItem.rightBarButtonItem.enabled=NO;
-    self.tableView.userInteractionEnabled=NO;
-    self.title=resign?@"正在重新签名…":rollback?@"正在恢复备份…":@"正在下载并签名…";
+    [self updateControls];
+    [self showSigningNotice:resign?@"正在重新签名…":rollback?@"正在恢复备份…":@"正在下载并签名…" color:UIColor.labelColor duration:0];
     LCUInstallResult done=^(NSString *error){
         dispatch_async(dispatch_get_main_queue(),^{
             self.applying=NO;
-            self.navigationController.modalInPresentation=NO;
-            self.navigationItem.leftBarButtonItem.enabled=YES;
-            self.navigationItem.rightBarButtonItem.enabled=YES;
-            self.tableView.userInteractionEnabled=YES;
-            self.title=@"模块更新";
+            [self.notice removeFromSuperview];
+            [self updateControls];
             [self reloadModules];
             if(resign){
                 NSString *message=[NSString stringWithFormat:@"%@ 已重新签名。请完全退出并重新打开 LiveContainer 后生效。",m[@"name"]];
-                [self presentSigningResultFrom:self title:error?@"签名失败":@"签名成功" text:error?:message];
+                self.deferredResult=@{@"sign":@YES,@"title":error?@"签名失败":@"签名成功",@"text":error?:message};
             }else{
-                [self message:error?@"未替换模块":@"重启后生效" text:error?:@"旧版已备份。请完全退出 LiveContainer 后重新打开。"];
+                self.deferredResult=@{@"title":error?@"未替换模块":@"重启后生效",@"text":error?:@"旧版已备份。请完全退出 LiveContainer 后重新打开。"};
             }
+            [self showDeferredResult];
         });
     };
     if(resign){

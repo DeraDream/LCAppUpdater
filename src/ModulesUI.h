@@ -190,7 +190,7 @@
     self.entry.frame=CGRectMake(host.bounds.size.width-154,bottom-49,138,40);
     if(self.entry.superview!=host){
         [host addSubview:self.entry];
-        if(!self.applying&&(!self.modules||NSProcessInfo.processInfo.systemUptime-self.lastScan>1800))[self reloadModules];
+        if(!self.applying&&(!self.modules||NSProcessInfo.processInfo.systemUptime-self.lastScan>=5*60))[self reloadModules];
     }
 }
 -(void)open {

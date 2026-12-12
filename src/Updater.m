@@ -3,6 +3,7 @@
 #import <JavaScriptCore/JavaScriptCore.h>
 #import "core.h"
 #import "Badges.h"
+#import "UpdatesUI.h"
 
 @protocol LCGroupPath
 + (NSURL *)appGroupPath;
@@ -25,12 +26,12 @@ static NSDictionary *scan(NSMutableDictionary *keys) {
             NSDictionary *m=[NSDictionary dictionaryWithContentsOfURL:[u URLByAppendingPathComponent:@"LCAppInfo.plist"]];
             NSString *key=m[@"LCOrignalBundleIdentifier"]?:i[@"LCOrignalBundleIdentifier"]?:i[@"LCBundleIdentifier"]?:i[@"CFBundleIdentifier"];
             if(![key isKindOfClass:NSString.class]||!key.length)continue;
-            key=key.lowercaseString;
+            key=[key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
             NSString *identity=[NSString stringWithFormat:@"%@:%@:%@",[root isEqual:doc]?@"local":@"shared",i[@"CFBundleIdentifier"]?:@"",u.lastPathComponent];
             keys[identity]=key;
             NSString *v=i[@"CFBundleShortVersionString"];
-            if(d[key]||[m[@"isHidden"] boolValue]||[i[@"isHidden"] boolValue]||[i[@"isLocked"] boolValue]||[m[@"isLocked"] boolValue]||![v isKindOfClass:NSString.class])d[key]=@NO;
-            else d[key]=v;
+            if(d[key]||[m[@"isHidden"] boolValue]||[i[@"isHidden"] boolValue]||[i[@"isLocked"] boolValue]||[m[@"isLocked"] boolValue]||![v isKindOfClass:NSString.class]||!v.length)d[key]=@NO;
+            else d[key]=[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         }
     }
     return d;
@@ -46,21 +47,22 @@ static UITabBar *findBar(UIView *v){
     return nil;
 }
 
-@interface LCUButton : UIButton
-@property(copy) NSString *key;
-@property(strong) NSObject *original;
-@property(strong) NSObject *metadata;
-@property(copy) NSString *expected;
-@end
-@implementation LCUButton
+#import "SourcesUI.h"
+@protocol LCUGridRemoval
+-(NSDictionary *)allEntriesByKey;
+-(void)confirmUninstallEntry:(id)entry;
 @end
 
 @interface LCUController : NSObject
 @end
 @implementation LCUController {
     JSContext *js;
-    UIButton *banner;
-    NSMutableArray<LCUButton *> *covers;
+    LCURowHost *rowHost;
+    LCUSourceGrid *sourceGrid;
+    NSDictionary *library,*waitingItem;
+    NSString *waitingIdentity;
+    BOOL nativeSources;
+    NSTimeInterval waitUntil;
     NSDictionary *local,*gridKeys;
     NSSet *badgeIDs,*badgeKeys;
     NSMutableArray *badges;
@@ -75,22 +77,10 @@ static UITabBar *findBar(UIView *v){
     if((self=[super init])){
         js=[JSContext new];
         [js evaluateScript:[NSString stringWithUTF8String:(const char *)core_js]];
-        covers=[NSMutableArray new];
         badges=[NSMutableArray new];
-        banner=[UIButton buttonWithType:UIButtonTypeSystem];
-        UIButtonConfiguration *style=[UIButtonConfiguration plainButtonConfiguration];
-        style.baseForegroundColor=UIColor.labelColor;
-        style.imagePadding=5;
-        style.contentInsets=NSDirectionalEdgeInsetsMake(0,0,0,0);
-        style.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
-        UIBackgroundConfiguration *glass=[UIBackgroundConfiguration clearConfiguration];
-        glass.visualEffect=[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
-        glass.strokeWidth=0.5;
-        glass.strokeColor=[UIColor.labelColor colorWithAlphaComponent:0.12];
-        glass.backgroundInsets=NSDirectionalEdgeInsetsMake(6,0,6,0);
-        style.background=glass;
-        banner.configuration=style;
-        [banner addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
+        rowHost=[LCURowHost new];
+        rowHost.row=[[LCUUpdateRow alloc] initWithFrame:CGRectZero];
+        [rowHost.row addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
         [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     }
     return self;
@@ -100,37 +90,65 @@ static UITabBar *findBar(UIView *v){
     NSDictionary *index=[[js[@"badgeIndex"] callWithArguments:@[pending?:@[],gridKeys?:@{}]] toDictionary];
     badgeIDs=[NSSet setWithArray:index[@"ids"]?:@[]];
     badgeKeys=[NSSet setWithArray:index[@"keys"]?:@[]];
+    [self refreshGrid];
 }
--(void)fetch:(NSArray *)urls {
+-(void)refreshGrid {
+    if(!sourceGrid||!sources)return;
+    NSMutableArray *groups=[NSMutableArray new];
+    for(NSString *url in sources){
+        NSDictionary *group=library[url];
+        NSMutableDictionary *copy=group.mutableCopy?:[@{@"source":url,@"name":[NSURL URLWithString:url].host?:@"未知源",@"error":busy?@"载入中…":@"载入失败 · 重试"} mutableCopy];
+        copy[@"items"]=[[js[@"sourceItems"] callWithArguments:@[group[@"items"]?:@[],local?:NSNull.null]] toArray]?:@[];
+        [groups addObject:copy];
+    }
+    [sourceGrid displayGroups:groups busy:busy];
+}
+-(void)fetch:(NSArray *)urls only:(NSString *)single {
+    if(busy)return;
     busy=YES;
     sources=urls.copy;
-    NSMutableArray *result=[NSMutableArray new];
+    NSMutableDictionary *result=single?library.mutableCopy:[NSMutableDictionary new];
+    if(!result)result=[NSMutableDictionary new];
+    if(single)[result removeObjectForKey:single];
+    [self refreshGrid];
     dispatch_group_t g=dispatch_group_create();
-    for(id s in urls){
-        if(![s isKindOfClass:NSString.class])continue;
-        NSURL *u=[NSURL URLWithString:s];
-        if(![u.scheme.lowercaseString isEqual:@"https"]||!u.host.length)continue;
+    for(NSString *s in urls){
+        if(single&&![s isEqual:single])continue;
+        NSURL *u=LCUSecureURL(s,nil);
+        if(!u){
+            result[s]=@{@"source":s,@"name":[NSURL URLWithString:s].host?:@"未知源",@"error":@"请使用 HTTPS"};
+            continue;
+        }
         dispatch_group_enter(g);
         NSURLRequest *req=[NSURLRequest requestWithURL:u cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
         [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *response,NSError *err){
             id json=(!err&&data.length&&data.length<16000000&&[response.URL.scheme isEqual:@"https"]&&[(NSHTTPURLResponse *)response statusCode]==200)?[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]:nil;
             dispatch_async(dispatch_get_main_queue(),^{
                 if([json isKindOfClass:NSDictionary.class]&&[json[@"apps"] isKindOfClass:NSArray.class]){
+                    NSMutableArray *items=[NSMutableArray new];
                     for(NSDictionary *item in [[self->js[@"catalog"] callWithArguments:@[json[@"apps"]]] toArray]){
-                        NSURL *link=[NSURL URLWithString:item[@"url"] relativeToURL:response.URL].absoluteURL;
-                        if(![link.scheme.lowercaseString isEqual:@"https"]||!link.host.length)continue;
                         NSMutableDictionary *r=item.mutableCopy;
-                        r[@"url"]=link.absoluteString;
+                        r[@"url"]=LCUSecureURL(item[@"url"],response.URL).absoluteString?:@"";
+                        r[@"icon"]=LCUSecureURL(item[@"icon"],response.URL).absoluteString?:@"";
                         r[@"source"]=s;
-                        [result addObject:r];
+                        [items addObject:r];
                     }
+                    NSString *name=[json[@"name"] isKindOfClass:NSString.class]?json[@"name"]:nil;
+                    NSString *icon=LCUSecureURL(json[@"iconURL"],response.URL).absoluteString;
+                    result[s]=@{@"name":name.length?name:u.host,@"source":s,@"icon":icon?:items.firstObject[@"icon"]?:@"",@"items":items};
                 }
                 dispatch_group_leave(g);
             });
         }] resume];
     }
     dispatch_group_notify(g,dispatch_get_main_queue(),^{
-        self->rows=result;
+        self->library=result;
+        NSMutableArray *flat=[NSMutableArray new];
+        for(NSString *s in urls)for(NSDictionary *row in result[s][@"items"]){
+            if(![row[@"url"] length])continue;
+            [flat addObject:@{@"id":row[@"id"],@"version":row[@"version"],@"source":s,@"url":row[@"url"],@"name":row[@"name"]}];
+        }
+        self->rows=flat;
         self->busy=NO;
         [self rebuild];
     });
@@ -143,22 +161,31 @@ static UITabBar *findBar(UIView *v){
 -(void)menu {
     if(!running&&queue.count){queue=nil; [self alert:@"已取消等待中的更新。"];return;}
     if(running){[queue removeAllObjects]; [self alert:@"已取消后续队列。当前安装请在 LiveContainer 中处理。"];return;}
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"可用更新" message:@"请核对下载域名。替换时选择原应用，重要数据请先备份。" preferredStyle:UIAlertControllerStyleAlert];
     NSArray *snapshot=pending;
-    NSMutableArray *choices=[NSMutableArray new];
-    for(NSDictionary *r in snapshot)[choices addObject:@[r]];
-    if(snapshot.count>1)[choices addObject:snapshot];
-    for(NSArray *list in choices){
-        NSDictionary *r=list[0];
-        NSString *title=list.count>1?@"全部更新":[NSString stringWithFormat:@"%@ %@ → %@ (%@)",r[@"name"],local[r[@"id"]],r[@"version"],[NSURL URLWithString:r[@"url"]].host];
-        [a addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-            self->queue=list.mutableCopy;
-            self->nextScan=0;
-        }]];
+    if(!snapshot.count||window.rootViewController.presentedViewController)return;
+    void (^choose)(NSArray *)=^(NSArray *items){
+        if(self->running||self->queue.count)return;
+        self->queue=items.mutableCopy;
+        self->nextScan=0;
+    };
+    if(snapshot.count==1){
+        NSDictionary *item=snapshot.firstObject;
+        NSString *message=[NSString stringWithFormat:@"%@ → %@\n%@\n替换时请选择原应用，重要数据请先备份。",local[item[@"id"]],item[@"version"],[NSURL URLWithString:item[@"url"]].host];
+        UIAlertController *alert=[UIAlertController alertControllerWithTitle:[@"更新 " stringByAppendingString:item[@"name"]] message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"立即更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){choose(snapshot);}]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [window.rootViewController presentViewController:alert animated:YES completion:nil];
+        return;
     }
-    [a addAction:[UIAlertAction actionWithTitle:@"重新检查" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){self->nextFetch=0;}]];
-    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [window.rootViewController presentViewController:a animated:YES completion:nil];
+    LCUUpdatesSheet *sheet=[[LCUUpdatesSheet alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    sheet.items=snapshot;
+    sheet.installed=local;
+    sheet.choose=choose;
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:sheet];
+    nav.modalPresentationStyle=UIModalPresentationPageSheet;
+    nav.sheetPresentationController.detents=@[[UISheetPresentationControllerDetent mediumDetent],[UISheetPresentationControllerDetent largeDetent]];
+    nav.sheetPresentationController.prefersGrabberVisible=YES;
+    [window.rootViewController presentViewController:nav animated:YES completion:nil];
 }
 -(void)advance:(NSTimeInterval)now {
     NSString *step=[[js[@"queueStep"] callWithArguments:@[running?:NSNull.null,queue.firstObject?:NSNull.null,local?:@{},pending?:@[],sources?:@[],@(now>=deadline),@(scanning),@(busy)]] toString];
@@ -175,66 +202,88 @@ static UITabBar *findBar(UIView *v){
     deadline=now+600;
     [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":[NSURL URLWithString:r[@"url"]]}];
 }
-// Only use visible, paired metadata and Install elements. Never infer identity from an app name.
--(void)collect:(NSObject *)obj into:(NSMutableArray *)out seen:(NSHashTable *)seen depth:(int)depth {
-    if(!obj||depth>45||seen.count>=1500||[seen containsObject:obj]||[obj isKindOfClass:LCUButton.class])return;
-    [seen addObject:obj];
-    if([obj isKindOfClass:UIView.class]){
-        UIView *v=(id)obj;
-        if(v.hidden||v.alpha<0.01)return;
-        for(UIView *child in v.subviews)[self collect:child into:out seen:seen depth:depth+1];
+-(void)performSourceItem:(NSDictionary *)item {
+    if(running||queue.count||busy||waitingItem){
+        [self alert:@"当前任务尚未结束，请稍后再试。"];return;
     }
-    if(obj.isAccessibilityElement&&obj.accessibilityLabel.length)[out addObject:obj];
-    NSArray *children=obj.accessibilityElements;
-    if(children.count){
-        for(id child in children)[self collect:child into:out seen:seen depth:depth+1];
-    }else if([NSStringFromClass(obj.class) containsString:@"Hosting"]){
-        NSInteger n=[obj accessibilityElementCount];
-        if(n>0&&n<500)for(NSInteger i=0;i<n;i++)[self collect:[obj accessibilityElementAtIndex:i] into:out seen:seen depth:depth+1];
-    }
-}
--(void)decorate {
-    NSMutableArray *elements=[NSMutableArray new];
-    [self collect:window into:elements seen:[NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality] depth:0];
-    for(NSObject *meta in elements){
-        NSArray *parts=[meta.accessibilityLabel componentsSeparatedByString:@" • "];
-        if(parts.count!=2)continue;
-        NSString *key=[parts.lastObject lowercaseString];
-        NSString *v=local[key];
-        if(![v isKindOfClass:NSString.class])continue;
-        NSString *remote=[parts.firstObject componentsSeparatedByString:@" "].firstObject;
-        NSString *state=[[js[@"sourceState"] callWithArguments:@[remote,v]] toString];
-        CGRect m=[window convertRect:meta.accessibilityFrame fromCoordinateSpace:window.screen.coordinateSpace];
-        for(NSObject *button in elements){
-            if(![@[@"安装",@"安裝",@"Install"] containsObject:button.accessibilityLabel])continue;
-            CGRect f=[window convertRect:button.accessibilityFrame fromCoordinateSpace:window.screen.coordinateSpace];
-            if(f.size.width<32||f.size.width>130||f.size.height<20||f.size.height>80||fabs(CGRectGetMidY(f)-CGRectGetMidY(m))>22||CGRectGetMidX(f)<CGRectGetMidX(m)||!CGRectContainsRect(window.safeAreaLayoutGuide.layoutFrame,f))continue;
-            LCUButton *b=[[LCUButton alloc] initWithFrame:CGRectZero];
-            b.key=key;
-            b.original=button; b.metadata=meta; b.expected=meta.accessibilityLabel;
-            b.frame=f;
-            b.layer.cornerRadius=MIN(16,f.size.height/2);
-            b.titleLabel.font=[UIFont boldSystemFontOfSize:13];
-            BOOL newer=[state isEqual:@"update"];
-            BOOL same=[state isEqual:@"same"];
-            b.backgroundColor=newer?UIColor.systemBlueColor:(same?UIColor.systemRedColor:UIColor.systemGreenColor);
-            [b setTitle:newer?@"更新":(same?@"卸载…":@"已安装") forState:UIControlStateNormal];
-            [b addTarget:self action:@selector(sourceTap:) forControlEvents:UIControlEventTouchUpInside];
-            [covers addObject:b];
-            [window addSubview:b];
-            break;
-        }
-    }
-}
--(void)sourceTap:(LCUButton *)b {
-    if(![b.metadata.accessibilityLabel isEqual:b.expected]||!CGRectEqualToRect(b.frame,[window convertRect:b.original.accessibilityFrame fromCoordinateSpace:window.screen.coordinateSpace]))return;
-    if([b.currentTitle isEqual:@"更新"]){
-        if(running||queue.count){[self alert:@"请先处理 App 页的更新队列。"];return;}
-        if([b.original accessibilityActivate])return;
-        [self alert:@"请切换到 App 页，点击蓝色更新条并核对下载域名。多源时列出最高版本。"];
+    UITabBar *bar=findBar(window);
+    if(bar.items.count<4||bar.selectedItem!=bar.items.firstObject)return;
+    UITabBarController *tabs=nil;
+    for(UIResponder *p=bar.nextResponder;p;p=p.nextResponder)
+        if([p isKindOfClass:UITabBarController.class]){tabs=(id)p;break;}
+    waitingIdentity=[gridKeys allKeysForObject:item[@"id"]].firstObject;
+    waitingItem=item;
+    nextScan=0;
+    waitUntil=NSProcessInfo.processInfo.systemUptime+20;
+    if(tabs.viewControllers.count>=4&&tabs.tabBar==bar){
+        tabs.selectedIndex=1;
+        [sourceGrid removeFromSuperview];
     }else{
-        [self alert:[NSString stringWithFormat:@"%@ 已安装（%@）。请到 App 页长按该应用，选择卸载，并按原生提示决定是否保留数据。",b.key,local[b.key]]];
+        [self alert:@"请在 20 秒内切换到 App 页继续。"];
     }
+}
+-(void)continueSourceItem:(NSTimeInterval)now {
+    if(!waitingItem)return;
+    if(now>waitUntil){waitingItem=nil;[self alert:@"操作已超时，请重新选择应用。"];return;}
+    if(busy||scanning||nextScan==0)return;
+    NSDictionary *item=waitingItem;
+    waitingItem=nil;
+    NSArray *items=library[item[@"source"]][@"items"];
+    NSArray *identities=[gridKeys allKeysForObject:item[@"id"]];
+    BOOL identityOK=[item[@"action"] isEqual:@"install"]?identities.count==0:(identities.count==1&&[waitingIdentity isEqual:identities.firstObject]);
+    if(!identityOK||running||queue.count||![sources containsObject:item[@"source"]]||
+       ![[js[@"sourceCheck"] callWithArguments:@[item,items?:@[],local?:@{}]] toBool]){
+        [self alert:@"应用状态或来源已变化，请重新选择。"];return;
+    }
+    if([item[@"action"] isEqual:@"remove"]){
+        NSString *key=identities.firstObject;
+        if([key hasPrefix:@"shared:"]){[self alert:@"共享应用请先在 App 页解除共享后再卸载。"];return;}
+        id<LCUGridRemoval> grid=installRowLayout()?(id)visibleGrid(window):nil;
+        if(key&&[(id)grid respondsToSelector:@selector(allEntriesByKey)]&&[(id)grid respondsToSelector:@selector(confirmUninstallEntry:)]){
+            id entry=grid.allEntriesByKey[key];
+            if(entry&&[entry isKindOfClass:NSClassFromString(@"LGEntry")]){
+                [grid confirmUninstallEntry:entry];
+                nextScan=0;
+                return;
+            }
+        }
+        [self alert:[NSString stringWithFormat:@"请在 App 页长按「%@」并选择卸载，再按提示决定是否保留数据。",item[@"name"]]];
+        return;
+    }
+    NSURL *url=LCUSecureURL(item[@"url"],nil);
+    if(!url)return;
+    running=item;
+    deadline=now+600;
+    [NSNotificationCenter.defaultCenter postNotificationName:@"InstallAppNotification" object:@{@"url":url}];
+}
+-(void)showSources:(UITabBar *)bar {
+    if(nativeSources)return;
+    if(!sourceGrid){
+        sourceGrid=[[LCUSourceGrid alloc] initWithFrame:CGRectZero];
+        __weak typeof(self) weakSelf=self;
+        sourceGrid.refresh=^(NSString *url){
+            typeof(self) owner=weakSelf;
+            if(!owner||owner->busy)return;
+            NSArray *saved=[NSUserDefaults.standardUserDefaults stringArrayForKey:@"LCAltStoreSourceURLs"]?:@[];
+            [owner fetch:saved only:[saved isEqual:owner->sources]?url:nil];
+        };
+        sourceGrid.manage=^(NSString *name){
+            typeof(self) owner=weakSelf;
+            if(!owner)return;
+            owner->nativeSources=YES;
+            [owner->sourceGrid removeFromSuperview];
+            [owner alert:name?[NSString stringWithFormat:@"在原生源页面找到「%@」，点击右侧 … 管理或删除。切换到 App 再返回即可恢复网格。",name]:@"请点击原生页面右上角 ＋ 添加源。切换到 App 再返回即可恢复网格。"];
+        };
+        sourceGrid.performItem=^(NSDictionary *item){[weakSelf performSourceItem:item];};
+        [self refreshGrid];
+    }
+    UIViewController *host=window.rootViewController;
+    sourceGrid.host=host;
+    CGRect tab=[bar convertRect:bar.bounds toView:host.view];
+    CGFloat bottom=CGRectGetMinY(tab);
+    if(bottom<150||bottom>host.view.bounds.size.height)bottom=host.view.bounds.size.height-host.view.safeAreaInsets.bottom-64;
+    sourceGrid.frame=CGRectMake(0,0,host.view.bounds.size.width,bottom);
+    if(sourceGrid.superview!=host.view)[host.view addSubview:sourceGrid];
 }
 // Scope the menu action to the synchronous presentation of the pressed grid cell.
 -(void)installGridMenu {
@@ -285,9 +334,6 @@ static UITabBar *findBar(UIView *v){
     [self installGridMenu];
     for(UIView *badge in badges)[badge removeFromSuperview];
     [badges removeAllObjects];
-    for(UIView *v in covers)[v removeFromSuperview];
-    [covers removeAllObjects];
-    banner.hidden=YES;
     UIApplication *app=UIApplication.sharedApplication;
     if(app.applicationState!=UIApplicationStateActive)return;
     window=nil;
@@ -296,15 +342,17 @@ static UITabBar *findBar(UIView *v){
             for(UIWindow *w in ((UIWindowScene *)scene).windows)if(w.isKeyWindow)window=w;
     if(!window||window.rootViewController.presentedViewController)return;
     UITabBar *bar=findBar(window);
-    if(bar.items.count<4)return;
+    if(bar.items.count<4){[sourceGrid removeFromSuperview];return;}
     BOOL source=bar.selectedItem==bar.items.firstObject;
     BOOL apps=bar.selectedItem==bar.items[1];
-    if(!source&&!apps)return;
+    if(!source){[sourceGrid removeFromSuperview];nativeSources=NO;}
+    if(!apps)[rowHost sync:window label:@""];
+    if(!source&&!apps){waitingItem=nil;return;}
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     NSArray *urls=[NSUserDefaults.standardUserDefaults stringArrayForKey:@"LCAltStoreSourceURLs"]?:@[];
-    if(!busy&&(now>=nextFetch||![urls isEqual:sources]||(wasSource&&apps&&nextFetch-now<285))){
+    if(!busy&&(now>=nextFetch||![urls isEqual:sources]||(wasSource&&apps&&!waitingItem&&nextFetch-now<285))){
         nextFetch=now+300;
-        [self fetch:urls];
+        [self fetch:urls only:nil];
     }
     wasSource=source;
     if(!scanning&&now>=nextScan){
@@ -314,44 +362,30 @@ static UITabBar *findBar(UIView *v){
             NSMutableDictionary *keys=[NSMutableDictionary new];
             NSDictionary *d=scan(keys);
             dispatch_async(dispatch_get_main_queue(),^{
+                BOOL changed=![self->local isEqual:d]||![self->gridKeys isEqual:keys];
                 self->local=d;
                 self->gridKeys=keys;
                 self->scanning=NO;
-                [self rebuild];
+                if(changed)[self rebuild];
             });
         });
     }
-    if(source){if(local.count)[self decorate];return;}
+    if(source){
+        if(waitingItem&&now>waitUntil){waitingItem=nil;[self alert:@"操作已超时，请重新选择。"];}
+        [self showSources:bar];
+        return;
+    }
+    if(waitingItem){[self continueSourceItem:now];return;}
     [self advance:now];
     if(badgeIDs.count)markApps(window,badgeIDs,badgeKeys,badges);
-    if(!pending.count&&!running&&!queue.count)return;
-    // Keep both toolbar groups clear, including the invisible touch area.
-    CGRect safe=window.safeAreaLayoutGuide.layoutFrame;
-    CGFloat available=CGRectGetWidth(safe)-224;
-    if(available<44)return;
-    BOOL compact=available<96;
-    CGFloat width=MIN(available,compact?72:108);
-    NSString *count=pending.count>99?@"99+":[NSString stringWithFormat:@"%lu",(unsigned long)pending.count];
-    NSString *label=running?@"安装中":queue.count?@"等待中":[count stringByAppendingString:@" 个更新"];
-    NSString *text=compact?(running||queue.count?@"":count):label;
-    NSString *symbol=running?@"arrow.down.circle":queue.count?@"clock":@"arrow.up.circle.fill";
-    UIButtonConfiguration *style=banner.configuration;
-    UIImage *glyph=[UIImage systemImageNamed:symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium]];
-    style.image=[glyph imageWithTintColor:UIColor.systemBlueColor renderingMode:UIImageRenderingModeAlwaysOriginal];
-    style.attributedTitle=[[NSAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
-    banner.configuration=style;
-    banner.accessibilityLabel=label;
-    banner.accessibilityHint=running?@"停止后续更新，当前安装不受影响":queue.count?@"取消等待中的更新":@"查看可更新的应用和版本";
-    banner.frame=CGRectMake(floor(CGRectGetMidX(safe)-width/2),CGRectGetMinY(safe),width,44);
-    if(banner.superview!=window)[window addSubview:banner];
-    banner.hidden=NO;
-
+    NSString *label=[[js[@"rowTitle"] callWithArguments:@[pending?:@[],running?:NSNull.null,@(queue.count)]] toString];
+    [rowHost sync:window label:label];
 }
 @end
 
 __attribute__((constructor)) static void startUpdater(void){
     dispatch_async(dispatch_get_main_queue(),^{
         static LCUController *controller;
-        if(NSClassFromString(@"LCAppInfo")&&NSClassFromString(@"LCSharedUtils"))controller=[LCUController new];
+        if(!controller&&NSClassFromString(@"LCAppInfo")&&NSClassFromString(@"LCSharedUtils"))controller=[LCUController new];
     });
 }

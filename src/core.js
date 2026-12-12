@@ -15,14 +15,20 @@ function catalog(apps){
     if(!a || typeof a.bundleIdentifier!=='string'||!a.bundleIdentifier.trim())continue;
     const valid=x=>x && typeof x.version==='string' && x.version.trim() && typeof x.downloadURL==='string' && x.downloadURL.trim();
     const v=(Array.isArray(a.versions)&&a.versions.find(valid))||a;
-    if(valid(v))out.push({id:a.bundleIdentifier.trim().toLowerCase(),version:v.version.trim(),url:v.downloadURL.trim(),name:typeof a.name==='string'?a.name:a.bundleIdentifier});
+    const text=x=>typeof x==='string'?x.trim():'';
+    const history=(Array.isArray(a.versions)?a.versions:[]).filter(x=>x&&text(x.version)).slice(0,30);
+    if(!history.length&&text(a.version))history.push(a);
+    out.push({id:a.bundleIdentifier.trim().toLowerCase(),version:text(v.version)||text(history[0]?.version),
+      url:valid(v)?v.downloadURL.trim():'',name:text(a.name)||a.bundleIdentifier,
+      icon:text(a.iconURL),summary:text(a.subtitle)||text(a.localizedDescription),
+      history:history.map(x=>[text(x.version),text(x.versionDate).slice(0,10),text(x.versionDescription)].filter(Boolean).join('  ')).join('\n\n')});
   }
   return out;
 }
 function updates(rows,local,sources=[]){
   const best=new Map();
   for(const r of rows){
-    if(compare(r.version,local[r.id])!==1)continue;
+    if(!r.url||compare(r.version,local[r.id])!==1)continue;
     const prev=best.get(r.id);
     const order=prev?compare(r.version,prev.version):1;
     if(order>0 || (order===0 && sources.indexOf(r.source)<sources.indexOf(prev.source)))best.set(r.id,r);
@@ -48,7 +54,7 @@ function queueStep(active,head,local,pending,sources,expired,scanning,busy){
   if(scanning)return 'wait';
   if(active){
     const order=compare(local[active.id],active.version);
-    if(order===0 || order===1)return 'complete';
+    if((typeof active.version==='string' && active.version.length && local[active.id]===active.version) || order===0 || order===1)return 'complete';
     return expired?'timeout':'wait';
   }
   if(!head||busy)return 'wait';
@@ -57,3 +63,35 @@ function queueStep(active,head,local,pending,sources,expired,scanning,busy){
     r.source===head.source && r.url===head.url)?'start':'stale';
 }
 if(typeof module!=='undefined')module.exports={compare,catalog,updates,badgeIndex,menuUpdate,sourceState,queueStep};
+function rowTitle(items,running,queued){
+  if(running)return '正在安装 '+running.name+' · 停止后续更新';
+  if(queued)return '等待更新 · 点击取消';
+  const n=items.length;
+  if(!n)return '';
+  if(n===1)return '↑ '+items[0].name+' 可升为 '+items[0].version;
+  if(n===2)return '↑ '+items[0].name+'、'+items[1].name+' 可更新';
+  return '↑ 有 '+n+' 个应用可更新';
+}
+if(typeof module!=='undefined')module.exports.rowTitle=rowTitle;
+
+function sourceItem(row,local){
+  const v=local&&local[row.id];
+  if(v===false||v==='')return {...row,action:'blocked',installed:''};
+  if(local==null || typeof local!=='object')return {...row,action:'loading',installed:''};
+  const installed=typeof v==='string'?v:'';
+  let action=sourceState(row.version,installed||null);
+  if(action==='same'||action==='installed')action='remove';
+  if((!row.url||!row.version)&&action!=='remove')action='unavailable';
+  return {...row,action,installed};
+}
+function sourceItems(items,local){
+  return items.map(row=>sourceItem(row,local));
+}
+function sourceCheck(request,items,local){
+  const row=items.find(x=>x.source===request.source&&x.id===request.id&&
+    x.version===request.version&&x.url===request.url);
+  if(!row||!local)return false;
+  const now=sourceItem(row,local);
+  return ['install','update','remove'].includes(now.action)&&now.action===request.action&&now.installed===request.installed;
+}
+if(typeof module!=='undefined')Object.assign(module.exports,{sourceItem,sourceItems,sourceCheck});

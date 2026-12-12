@@ -81,3 +81,70 @@ test('embedded script exposes every Objective-C entry point without CommonJS',()
   for(const [,key] of calls)assert.equal(typeof context[key],'function',key);
   assert.equal(context.queueStep(null,a,local,[a],sources,false,false,false),'start');
 });
+test('inline update row and queue priority',()=>{
+  const {rowTitle}=require('../src/core');
+  const items=[{name:'Coop',version:'1.1.9'},{name:'One'},{name:'Yattee'}];
+  assert.equal(rowTitle([],null,0),'');
+  assert.equal(rowTitle(items.slice(0,1),null,0),'↑ Coop 可升为 1.1.9');
+  assert.equal(rowTitle(items.slice(0,2),null,0),'↑ Coop、One 可更新');
+  assert.equal(rowTitle(items,null,0),'↑ 有 3 个应用可更新');
+  assert.match(rowTitle([],null,1),/取消/);
+  assert.match(rowTitle(items,items[0],2),/安装 Coop/);
+});
+const {sourceItem,sourceCheck}=require('../src/core');
+const coop={...a,name:'Coop',id:'io.github.zhdsmy.coop',version:'1.1.8'};
+test('Coop grid action comes from installed identity, independent of label or source',()=>{
+  for(const [value,action] of [[undefined,'install'],['1.1.7','update'],['1.1.8','remove'],['1.1.8.0','remove'],['1.2','remove'],[false,'blocked']]){
+    const disk={[coop.id]:value};
+    const result=sourceItem({...coop,name:'custom name'},disk);
+    assert.equal(result.action,action);
+    assert.equal(sourceCheck(result,[coop],disk),action!=='blocked');
+  }
+  assert.equal(sourceItem(coop,null).action,'loading');
+  assert.equal(sourceItem(coop,{'another.id':'1.1.8'}).action,'install');
+});
+test('selected source wins in sheet, global update selects highest version',()=>{
+  const disk={[coop.id]:'1.1.7'};
+  const other={...coop,source:'second',version:'1.2',url:'https://b/coop.ipa'};
+  const request=sourceItem(coop,disk);
+  assert.equal(updates([other,coop],disk,sources)[0],other);
+  assert.equal(sourceCheck(request,[other],disk),false);
+  assert.equal(sourceCheck(request,[other,coop],disk),true);
+  assert.equal(sourceCheck(request,[{...coop,url:other.url}],disk),false);
+  assert.equal(sourceCheck(request,[coop],{[coop.id]:'1.1.8'}),false);
+});
+test('fresh install, update and removal requests expire after state changes',()=>{
+  const disk={[coop.id]:'1.1.8'};
+  assert.equal(sourceCheck(sourceItem(coop,{}),[coop],disk),false);
+  for(const d of [{},null,{[coop.id]:false},{[coop.id]:'1.2'}])
+    assert.equal(sourceCheck(sourceItem(coop,disk),[coop],d),false);
+  assert.equal(sourceCheck(sourceItem(coop,disk),[],disk),false);
+});
+test('app details retain version notes and unavailable apps cannot trigger install',()=>{
+  const [r]=catalog([{name:'Coop',bundleIdentifier:coop.id.toUpperCase(),iconURL:'icon.png',subtitle:'client',
+    versions:[{version:'1.1.8',versionDate:'2026-01-04T12:00',versionDescription:'New'},null,{version:'1.1.7',versionDescription:'Old'}]}]);
+  assert.equal(r.id,coop.id);
+  assert.equal(r.summary,'client');
+  assert.equal(r.icon,'icon.png');
+  assert.match(r.history,/1.1.8  2026-01-04  New\n\n1.1.7  Old/);
+  assert.equal(sourceItem(r,{}).action,'unavailable');
+  assert.equal(sourceItem(r,{[coop.id]:'1.1.7'}).action,'unavailable');
+  assert.deepEqual(updates([r],{[coop.id]:'1.1.7'}),[]);
+});
+test('source list recomputes actions after install and uninstall without changing the catalog',()=>{
+  const {sourceItems}=require('../src/core');
+  const rows=[coop,b,{...a,url:''}];
+  const actions=local=>sourceItems(rows,local).map(x=>x.action);
+  assert.deepEqual(actions(null),['loading','loading','loading']);
+  assert.deepEqual(actions({}),['install','install','unavailable']);
+  assert.deepEqual(actions({[coop.id]:'1.1.8',[b.id]:'1'}),['remove','update','unavailable']);
+  assert.deepEqual(actions({[coop.id]:false,[b.id]:''}),['blocked','blocked','unavailable']);
+  assert.equal(actions({})[0],'install');
+  assert.equal(coop.action,undefined);
+});
+test('exact nonnumeric version finishes a manual install without guessing prerelease order',()=>{
+  const active={...a,version:'2.0-beta.1'};
+  assert.equal(step({active,disk:{[a.id]:'2.0-beta.1'},expired:true}),'complete');
+  assert.equal(step({active,disk:{[a.id]:'2.0-beta.2'}}),'wait');
+  assert.equal(step({active,disk:{},expired:true}),'timeout');
+});

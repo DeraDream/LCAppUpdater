@@ -21,6 +21,8 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
 @property(copy) NSArray *modules;
 @property(strong) NSMutableDictionary *releases,*states,*checks;
 @property(weak) UIWindow *moduleWindow;
+@property(weak) UITabBar *moduleTabs;
+@property(strong) UIButton *modeButton;
 @property(weak) UINavigationBar *rootBar;
 @property BOOL nativeMode,lockedBar,barWasEnabled,scanning;
 @property(copy) NSDictionary *deferredResult;
@@ -199,6 +201,7 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
 -(void)updateControls {
     BOOL busy=self.applying||self.nativeJobs;
     self.viewIfLoaded.userInteractionEnabled=!busy;
+    self.modeButton.enabled=!busy;
     if(busy&&self.rootBar&&!self.lockedBar){
         self.barWasEnabled=self.rootBar.userInteractionEnabled;
         self.rootBar.userInteractionEnabled=NO;
@@ -206,6 +209,7 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
     }else if(!busy)[self unlockBar];
 }
 -(void)detachList {
+    [self.modeButton removeFromSuperview];
     [self unlockBar];
     self.rootBar=nil;
     if(!self.parentViewController)return;
@@ -217,24 +221,54 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
     if(self.applying||self.nativeJobs)return;
     self.nativeMode=YES;
     [self detachList];
+    [self sync:self.moduleTabs];
+}
+-(void)toggleMode {
+    if(self.applying||self.nativeJobs)return;
+    if(!self.nativeMode){[self nativeManagement];return;}
+    self.nativeMode=NO;
+    [self sync:self.moduleTabs];
+}
+-(void)placeModeButtonIn:(UIView *)host bottom:(CGFloat)bottom {
+    if(!self.modeButton){
+        UIButtonConfiguration *style=[UIButtonConfiguration grayButtonConfiguration];
+        style.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+        self.modeButton=[UIButton buttonWithConfiguration:style primaryAction:nil];
+        [self.modeButton addTarget:self action:@selector(toggleMode) forControlEvents:UIControlEventTouchUpInside];
+    }
+    UIButton *button=self.modeButton;
+    if(!button.superview||button.selected!=self.nativeMode){
+        button.selected=self.nativeMode;
+        UIButtonConfiguration *style=button.configuration;
+        style.image=[UIImage systemImageNamed:self.nativeMode?@"list.bullet":@"puzzlepiece.extension"];
+        button.configuration=style;
+        button.accessibilityLabel=self.nativeMode?@"原生列表，切换到增强列表":@"增强列表，切换到原生列表";
+    }
+    button.enabled=!self.applying&&!self.nativeJobs;
+    button.frame=CGRectMake(CGRectGetMaxX(host.safeAreaLayoutGuide.layoutFrame)-56,bottom-56,44,44);
+    if(button.superview!=host)[host addSubview:button];
+    else if(host.subviews.lastObject!=button)[host bringSubviewToFront:button];
 }
 -(void)sync:(UITabBar *)bar {
+    self.moduleTabs=bar;
     self.onTweaksPage=bar.window&&bar.items.count>=4&&bar.selectedItem==bar.items[2];
     self.moduleWindow=self.onTweaksPage?bar.window:nil;
     [self trackSignButtonIn:self.moduleWindow];
     if(!self.onTweaksPage){self.nativeMode=NO;self.tapTicket++;[self.notice removeFromSuperview];[self detachList];return;}
     UIViewController *host=bar.window.rootViewController;
-    if(self.nativeMode||host.presentedViewController)return;
+    if(host.presentedViewController)return;
     UINavigationBar *nav=LCUModuleRootBar(host.view,bar.selectedItem.title);
     if(!nav){[self detachList];return;}
     CGRect n=[nav convertRect:nav.bounds toView:host.view],t=[bar convertRect:bar.bounds toView:host.view];
     CGFloat y=CGRectGetMaxY(n),height=CGRectGetMinY(t)-y;
     if(!CGRectIntersectsRect(n,host.view.bounds)||height<100){[self detachList];return;}
+    if(self.nativeMode){[self placeModeButtonIn:host.view bottom:CGRectGetMinY(t)];return;}
     if(self.parentViewController&&self.parentViewController!=host)[self detachList];
     if(self.rootBar!=nav){[self unlockBar];self.rootBar=nav;}
     BOOL entering=self.parentViewController!=host;
     if(entering){[host addChildViewController:self];[host.view addSubview:self.view];[self didMoveToParentViewController:host];}
     self.view.frame=CGRectMake(0,y,CGRectGetWidth(host.view.bounds),height);
+    [self placeModeButtonIn:host.view bottom:CGRectGetMinY(t)];
     [self updateControls];
     struct stat st;
     struct timespec stamp={0,0};
@@ -252,11 +286,7 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
     self.tableView.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
     self.refreshControl=[UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(reloadModules) forControlEvents:UIControlEventValueChanged];
-    UIButton *native=[UIButton buttonWithType:UIButtonTypeSystem];
-    [native setTitle:@"原生管理（文件夹、重命名、删除）" forState:UIControlStateNormal];
-    [native addTarget:self action:@selector(nativeManagement) forControlEvents:UIControlEventTouchUpInside];
-    native.frame=CGRectMake(0,0,300,48);
-    self.tableView.tableFooterView=native;
+    self.tableView.contentInset=UIEdgeInsetsMake(0,0,60,0);
 }
 -(void)message:(NSString *)title text:(NSString *)text {
     UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:text preferredStyle:UIAlertControllerStyleAlert];
@@ -357,18 +387,16 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
     buttons.spacing=6;
     buttons.alignment=UIStackViewAlignmentCenter;
     BOOL newer=[self.releases[name][@"newer"] boolValue];
-    if([m[@"uuid"] length]){
-        NSString *title=newer?@"更新":@"签名";
-        BOOL sign=!newer;
-        UIButtonConfiguration *style=sign?[UIButtonConfiguration tintedButtonConfiguration]:[UIButtonConfiguration filledButtonConfiguration];
-        style.title=title;
+    if(newer&&[m[@"uuid"] length]){
+        UIButtonConfiguration *style=[UIButtonConfiguration filledButtonConfiguration];
+        style.title=@"更新";
         style.buttonSize=UIButtonConfigurationSizeSmall;
         style.contentInsets=NSDirectionalEdgeInsetsMake(7,10,7,10);
         style.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
         UIButton *button=[UIButton buttonWithConfiguration:style primaryAction:nil];
         button.tag=path.row;
-        button.accessibilityLabel=[NSString stringWithFormat:@"%@ %@",title,content.text];
-        [button addTarget:self action:sign?@selector(resignModule:):@selector(update:) forControlEvents:UIControlEventTouchUpInside];
+        button.accessibilityLabel=[NSString stringWithFormat:@"更新 %@",content.text];
+        [button addTarget:self action:@selector(update:) forControlEvents:UIControlEventTouchUpInside];
         [buttons addArrangedSubview:button];
     }
     if([m[@"uuid"] length]){
@@ -427,14 +455,6 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
         [self reloadModules];
     }]];
     [self presentViewController:a animated:YES completion:nil];
-}
--(void)resignModule:(UIButton *)sender {
-    if(self.applying||sender.tag<0||(NSUInteger)sender.tag>=self.modules.count)return;
-    NSDictionary *m=self.modules[sender.tag];
-    if(![m[@"uuid"] length]){
-        [self presentSigningResultFrom:self title:@"无法签名" text:m[@"problem"]];return;
-    }
-    [self apply:m release:nil rollback:NO];
 }
 -(void)update:(UIButton *)sender {
     if(sender.tag>=0&&(NSUInteger)sender.tag<self.modules.count)[self ask:self.modules[sender.tag] rollback:NO];

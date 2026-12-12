@@ -1,0 +1,17 @@
+name: LCAppUpdater
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node tests/core.js
+      - run: node --test tests/regression.js
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LCAppUpdater
+          path: build/LCAppUpdater.dylib
+          if-no-files-found: error

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p build
+python3 - <<'PY'
+from pathlib import Path
+data=Path('src/core.js').read_bytes()
+Path('build/core.h').write_text('static const unsigned char core_js[]={'+','.join(map(str,data))+',0};\n')
+PY
+xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -fobjc-arc -fblocks -Os -dynamiclib -Ibuild src/Updater.m -framework Foundation -framework UIKit -framework QuartzCore -framework JavaScriptCore -install_name @rpath/LCAppUpdater.dylib -o build/LCAppUpdater.dylib
+codesign -f -s - build/LCAppUpdater.dylib
+codesign --verify build/LCAppUpdater.dylib

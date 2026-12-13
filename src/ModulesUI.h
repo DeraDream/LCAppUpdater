@@ -544,7 +544,6 @@ static void LCUFindModuleSwitches(UIView *v,UIView *overlay,NSString *name,NSMut
         if([m[@"previous"] length])[actions addObject:[UIAction actionWithTitle:@"回退上一版本" image:[UIImage systemImageNamed:@"arrow.uturn.backward"] identifier:nil handler:^(UIAction *action){[self ask:m rollback:YES];}]];
         return [UIMenu menuWithTitle:@"模块管理" children:actions];
 }
-static char LCUHostModuleKey;
 -(UIContextMenuConfiguration *)tableView:(UITableView *)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
     if(self.applying||self.nativeJobs||path.row>=self.modules.count)return nil;
     NSDictionary *m=self.modules[path.row];
@@ -552,18 +551,15 @@ static char LCUHostModuleKey;
     NSString *name=LCUClassicName(m[@"name"]);
     NSUInteger matches=0;
     for(NSDictionary *other in self.modules)if([LCUClassicName(other[@"name"]) isEqual:name])matches++;
-    UIContextMenuConfiguration *native=matches==1?LCUHostMenu(self.parentViewController.view,self.view,name,NO):nil;
-    if(native){objc_setAssociatedObject(native,&LCUHostModuleKey,m,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return native;}
+    UIMenu *native=matches==1?LCUHostActions(self.parentViewController.view,self.view,name,NO,@[]):nil;
+    if(!native.children.count&&![m[@"uuid"] length])return nil;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *suggestions){
+        if(self.applying||self.nativeJobs||![self.modules containsObject:m])return nil;
         NSMutableArray *actions=[NSMutableArray new];
         if([m[@"uuid"] length])[actions addObjectsFromArray:[self moduleActions:m].children];
-        [actions addObject:[UIAction actionWithTitle:@"前往原生列表长按" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil handler:^(UIAction *a){[self nativeManagement];}]];
+        if(native.children.count)[actions addObjectsFromArray:native.children];
         return [UIMenu menuWithTitle:name children:actions];
     }];
-}
--(void)tableView:(UITableView *)table willDisplayContextMenuWithConfiguration:(UIContextMenuConfiguration *)config animator:(id<UIContextMenuInteractionAnimating>)animator {
-    NSDictionary *m=objc_getAssociatedObject(config,&LCUHostModuleKey);
-    if([m[@"uuid"] length]&&[self.modules containsObject:m])LCUAppendMenu(table.contextMenuInteraction,animator,[self moduleActions:m]);
 }
 -(void)ask:(NSDictionary *)m rollback:(BOOL)rollback {
     if(self.applying)return;

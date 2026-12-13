@@ -24,19 +24,21 @@ int main(void){@autoreleasepool {
     assert([fm createSymbolicLinkAtURL:[dir URLByAppendingPathComponent:@"link.dylib"] withDestinationURL:enabled error:NULL]);
     assert(LCUScanModules(dir).count==4);
     assert(row(dir,@"Folder")[@"kind"] && row(dir,@"link.dylib")[@"kind"]);
-    assert(!LCUToggleModule(dir,row(dir,@"TweakLoader.dylib"),NO));
+    assert(!LCUToggleTarget(dir,row(dir,@"TweakLoader.dylib"),NO));
     NSDictionary *m=row(dir,@"Test.dylib");
     assert([m[@"uuid"] length]);
-    assert(LCUToggleModule(dir,m,NO));
-    assert(!LCUToggleModule(dir,m,NO));
-    assert(LCUToggleModule(dir,row(dir,@"Test.dylib.disabled"),YES));
+    assert([LCUToggleTarget(dir,m,NO) isEqual:disabled]);
+    assert([fm moveItemAtURL:enabled toURL:disabled error:NULL]); // native action
+    assert(!LCUToggleTarget(dir,m,NO));
+    assert([LCUToggleTarget(dir,row(dir,@"Test.dylib.disabled"),YES) isEqual:enabled]);
+    assert([fm moveItemAtURL:disabled toURL:enabled error:NULL]);
     NSData *other=[@"different bytes" dataUsingEncoding:NSUTF8StringEncoding];
     assert([other writeToURL:disabled atomically:YES]);
-    assert(!LCUToggleModule(dir,m,NO));
+    assert(!LCUToggleTarget(dir,m,NO));
     assert([[NSData dataWithContentsOfURL:disabled] isEqual:other]);
     assert([fm removeItemAtURL:disabled error:NULL]);
     assert([other writeToURL:enabled atomically:YES]);
-    assert(!LCUToggleModule(dir,m,NO));
+    assert(!LCUToggleTarget(dir,m,NO));
     assert([fm removeItemAtURL:dir error:NULL]);
     return 0;
 }}

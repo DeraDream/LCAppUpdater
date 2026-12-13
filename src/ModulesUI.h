@@ -1,4 +1,5 @@
 #import "ModuleFiles.h"
+#import "NativeMenus.h"
 #import <signal.h>
 #import <unistd.h>
 
@@ -14,6 +15,28 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
         if(found)return found;
     }
     return nil;
+}
+
+// Only forward to a real host switch in a visible row whose full filename matches.
+// Never infer identity from sort order, screen coordinates or a partial label.
+static BOOL LCUHasModuleLabel(UIView *v,NSString *name){
+    if([v.accessibilityLabel isEqual:name]||([v isKindOfClass:UILabel.class]&&[((UILabel *)v).text isEqual:name]))return YES;
+    for(id element in v.accessibilityElements)if([element respondsToSelector:@selector(accessibilityLabel)]&&[[element accessibilityLabel] isEqual:name])return YES;
+    for(UIView *sub in v.subviews)if(LCUHasModuleLabel(sub,name))return YES;
+    return NO;
+}
+static void LCUFindModuleSwitches(UIView *v,UIView *overlay,NSString *name,NSMutableArray<UISwitch *> *matches){
+    if(v==overlay||v.hidden||v.alpha<0.01)return;
+    if([v isKindOfClass:UISwitch.class]){
+        for(UIView *row=v.superview;row;row=row.superview){
+            if([row isKindOfClass:UITableViewCell.class]||[row isKindOfClass:UICollectionViewCell.class]){
+                if(LCUHasModuleLabel(row,name))[matches addObject:(UISwitch *)v];
+                break;
+            }
+        }
+        return;
+    }
+    for(UIView *sub in v.subviews)LCUFindModuleSwitches(sub,overlay,name,matches);
 }
 
 @interface LCUModuleManager : UITableViewController <UIGestureRecognizerDelegate>
@@ -420,13 +443,34 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
     self.generation=NSUUID.UUID;
     [self updateControls];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
-        // Never overwrite an existing enabled/disabled sibling or rename a changed module.
-        BOOL ok=LCUToggleModule(LCUModuleFolder(),m,enabled);
+        NSURL *target=LCUToggleTarget(LCUModuleFolder(),m,enabled);
         dispatch_async(dispatch_get_main_queue(),^{
+            UIView *host=self.parentViewController.view;
+            NSMutableArray<UISwitch *> *matches=[NSMutableArray new];
+            if(target&&host.window&&self.onTweaksPage&&!self.nativeMode&&!self.nativeJobs)
+                LCUFindModuleSwitches(host,self.view,LCUClassicName(m[@"name"]),matches);
+            UISwitch *control=matches.count==1?matches.firstObject:nil;
+            if(!control.enabled||control.on==enabled||!(control.allControlEvents&UIControlEventValueChanged)){
+                self.applying=NO;
+                [self updateControls];
+                [self scanChecking:NO];
+                if(target&&self.onTweaksPage&&host.window&&!self.nativeJobs){
+                    [self nativeManagement];
+                    [self showSigningNotice:@"请在原生列表切换此模块；若已有旧状态，请完全退出后重开。" color:UIColor.labelColor duration:5];
+                }else if(!target){
+                    self.deferredResult=@{@"title":@"未更改启停状态",@"text":@"模块已变化或同名文件已存在。"};[self showDeferredResult];
+                }
+                return;
+            }
+            [control setOn:enabled animated:NO];
+            [control sendActionsForControlEvents:UIControlEventValueChanged];
+            // 3.8.0's native handler moves the file synchronously, then replaces its list item.
+            BOOL ok=[NSFileManager.defaultManager fileExistsAtPath:target.path]&&![NSFileManager.defaultManager fileExistsAtPath:[m[@"file"] path]];
+            if(!ok)[control setOn:!enabled animated:NO];
             self.applying=NO;
             [self updateControls];
             [self scanChecking:NO];
-            if(!ok){self.deferredResult=@{@"title":@"未更改启停状态",@"text":@"模块已变化、同名文件已存在或文件不可写。"};[self showDeferredResult];}
+            if(!ok){self.deferredResult=@{@"title":@"未确认启停变更",@"text":@"未检测到宿主完成切换，请在原生列表核对。"};[self showDeferredResult];}
         });
     });
 }
@@ -489,10 +533,7 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
 -(void)closeNotes {
     [self.presentedViewController dismissViewControllerAnimated:YES completion:nil];
 }
--(UIContextMenuConfiguration *)tableView:(UITableView *)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
-    NSDictionary *m=self.modules[path.row];
-    if(![m[@"uuid"] length]||self.applying)return nil;
-    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestions){
+-(UIMenu *)moduleActions:(NSDictionary *)m {
         NSMutableArray *actions=[NSMutableArray new];
         NSDictionary *r=self.releases[m[@"name"]];
         [actions addObject:[UIAction actionWithTitle:@"签名" image:[UIImage systemImageNamed:@"signature"] identifier:nil handler:^(UIAction *action){[self apply:m release:nil rollback:NO];}]];
@@ -501,8 +542,28 @@ static UINavigationBar *LCUModuleRootBar(UIView *view,NSString *title){
         if(r)[actions addObject:[UIAction actionWithTitle:@"更新日志" image:[UIImage systemImageNamed:@"doc.text"] identifier:nil handler:^(UIAction *action){[self notes:m];}]];
         [actions addObject:[UIAction actionWithTitle:@"设置更新源" image:[UIImage systemImageNamed:@"link"] identifier:nil handler:^(UIAction *action){[self configure:m];}]];
         if([m[@"previous"] length])[actions addObject:[UIAction actionWithTitle:@"回退上一版本" image:[UIImage systemImageNamed:@"arrow.uturn.backward"] identifier:nil handler:^(UIAction *action){[self ask:m rollback:YES];}]];
-        return [UIMenu menuWithTitle:m[@"binding"][@"source"]?:m[@"name"] children:actions];
+        return [UIMenu menuWithTitle:@"模块管理" children:actions];
+}
+static char LCUHostModuleKey;
+-(UIContextMenuConfiguration *)tableView:(UITableView *)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
+    if(self.applying||self.nativeJobs||path.row>=self.modules.count)return nil;
+    NSDictionary *m=self.modules[path.row];
+    if([m[@"kind"] isEqual:@"内置加载器"])return nil;
+    NSString *name=LCUClassicName(m[@"name"]);
+    NSUInteger matches=0;
+    for(NSDictionary *other in self.modules)if([LCUClassicName(other[@"name"]) isEqual:name])matches++;
+    UIContextMenuConfiguration *native=matches==1?LCUHostMenu(self.parentViewController.view,self.view,name,NO):nil;
+    if(native){objc_setAssociatedObject(native,&LCUHostModuleKey,m,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return native;}
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *suggestions){
+        NSMutableArray *actions=[NSMutableArray new];
+        if([m[@"uuid"] length])[actions addObjectsFromArray:[self moduleActions:m].children];
+        [actions addObject:[UIAction actionWithTitle:@"前往原生列表长按" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil handler:^(UIAction *a){[self nativeManagement];}]];
+        return [UIMenu menuWithTitle:name children:actions];
     }];
+}
+-(void)tableView:(UITableView *)table willDisplayContextMenuWithConfiguration:(UIContextMenuConfiguration *)config animator:(id<UIContextMenuInteractionAnimating>)animator {
+    NSDictionary *m=objc_getAssociatedObject(config,&LCUHostModuleKey);
+    if([m[@"uuid"] length]&&[self.modules containsObject:m])LCUAppendMenu(table.contextMenuInteraction,animator,[self moduleActions:m]);
 }
 -(void)ask:(NSDictionary *)m rollback:(BOOL)rollback {
     if(self.applying)return;

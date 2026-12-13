@@ -11,7 +11,7 @@
 + (NSURL *)appGroupPath;
 @end
 
-static NSDictionary *scan(NSMutableDictionary *keys,NSMutableDictionary *dates) {
+static NSArray<NSURL *> *LCUAppRoots(void) {
     NSFileManager *fm=NSFileManager.defaultManager;
     NSURL *doc=[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
     Class<LCGroupPath> c=(id)NSClassFromString(@"LCSharedUtils");
@@ -19,6 +19,21 @@ static NSDictionary *scan(NSMutableDictionary *keys,NSMutableDictionary *dates) 
     if (!group) group=[fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.SideStore.SideStore"];
     NSMutableArray *roots=[NSMutableArray arrayWithObject:doc];
     if(group)[roots addObject:[group URLByAppendingPathComponent:@"LiveContainer"]];
+    return roots;
+}
+static NSArray *LCUAppDirectoryStamps(NSArray<NSURL *> *roots){
+    NSMutableArray *result=[NSMutableArray new];
+    for(NSURL *root in roots){
+        struct stat st;
+        NSURL *dir=[root URLByAppendingPathComponent:@"Applications"];
+        if(stat(dir.fileSystemRepresentation,&st)==0)[result addObject:@[@(st.st_ino),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)]];
+        else [result addObject:NSNull.null];
+    }
+    return result;
+}
+static NSDictionary *scan(NSArray<NSURL *> *roots,NSMutableDictionary *keys,NSMutableDictionary *dates) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSURL *doc=roots.firstObject;
     NSMutableDictionary *d=[NSMutableDictionary dictionary];
     for(NSURL *root in roots){
         NSURL *dir=[root URLByAppendingPathComponent:@"Applications"];
@@ -83,7 +98,8 @@ static UITabBar *findBar(UIView *v){
     NSURL *packageURL;
     NSString *phase,*token,*expectedFolder;
     BOOL inboxPackage,sawPayload,didRescan;
-    NSTimeInterval nextFetch,nextScan,deadline;
+    NSTimeInterval nextFetch,nextScan,deadline,settleUntil;
+    NSArray *appRoots,*directoryStamps;
     BOOL busy,scanning,wasSource;
     __weak UIWindow *window;
 }
@@ -564,15 +580,25 @@ static UITabBar *findBar(UIView *v){
         [self fetch:urls only:nil];
     }
     wasSource=source;
+    if(!appRoots)appRoots=LCUAppRoots();
+    NSArray *stamps=LCUAppDirectoryStamps(appRoots);
+    if(directoryStamps&&![stamps isEqual:directoryStamps]){
+        nextScan=0;
+        settleUntil=now+3; // Files and LCAppInfo.plist can arrive after the .app directory.
+    }
+    directoryStamps=stamps;
     if(!scanning&&now>=nextScan){
         scanning=YES;
-        nextScan=now+(running?2:5);
+        BOOL settled=settleUntil>0&&now>=settleUntil;
+        if(settled)settleUntil=0;
+        nextScan=now+(settleUntil?0.6:running?2:5);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             NSMutableDictionary *keys=[NSMutableDictionary new];
             NSMutableDictionary *dates=[NSMutableDictionary new];
-            NSDictionary *d=scan(keys,dates);
+            NSDictionary *d=scan(self->appRoots,keys,dates);
             dispatch_async(dispatch_get_main_queue(),^{
                 BOOL changed=![self->local isEqual:d]||![self->gridKeys isEqual:keys];
+                if(changed||settled||![dates isEqual:self->installDates])LCUGridAppsChanged();
                 self->installDates=dates;
                 self->local=d;
                 self->gridKeys=keys;

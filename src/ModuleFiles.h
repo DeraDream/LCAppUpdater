@@ -2,6 +2,7 @@
 #import <mach-o/loader.h>
 #import <sys/stat.h>
 #import <stdio.h>
+#import <errno.h>
 #import "ModuleCommands.h"
 
 @protocol LCUModuleSigner
@@ -101,15 +102,17 @@ static NSDictionary *LCUBinding(NSDictionary *info,NSString *name){
         return @{@"source":@"DeraDream/LCAppUpdater",@"version":info[@"version"]};
     return nil;
 }
-static BOOL LCUToggleModule(NSURL *folder,NSDictionary *module,BOOL enabled){
+// Preflight only. The host's switch must perform the move and update its SwiftUI @State.
+static NSURL *LCUToggleTarget(NSURL *folder,NSDictionary *module,BOOL enabled){
     NSString *name=module[@"name"],*base=LCUClassicName(name);
     if(![module[@"uuid"] length]||![name isEqual:name.lastPathComponent]||[base hasPrefix:@"."]||
        ![base.pathExtension.lowercaseString isEqual:@"dylib"]||[base.lowercaseString isEqual:@"tweakloader.dylib"]||
-       enabled!=[name hasSuffix:@".disabled"])return NO;
+       enabled!=[name hasSuffix:@".disabled"])return nil;
     NSURL *file=[folder URLByAppendingPathComponent:name];
-    if(![file isEqual:module[@"file"]]||![LCUHash(LCUModuleData(file)) isEqual:module[@"hash"]])return NO;
+    if(![file isEqual:module[@"file"]]||![LCUHash(LCUModuleData(file)) isEqual:module[@"hash"]])return nil;
     NSURL *target=[folder URLByAppendingPathComponent:enabled?base:[base stringByAppendingString:@".disabled"]];
-    return renamex_np(file.fileSystemRepresentation,target.fileSystemRepresentation,RENAME_EXCL)==0;
+    struct stat st;
+    return lstat(target.fileSystemRepresentation,&st)<0&&errno==ENOENT?target:nil;
 }
 static NSArray *LCUScanModules(NSURL *folder){
     NSMutableArray *list=[NSMutableArray new];

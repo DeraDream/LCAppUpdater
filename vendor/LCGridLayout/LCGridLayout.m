@@ -2,6 +2,7 @@
 // Development source. A successful build is NOT a substitute for device validation.
 // LCAppUpdater integration, 2026-12-13: inline update row and menu action.
 #import "GridBridge.h"
+#import "NativeMenus.h"
 #import <UIKit/UIKit.h>
 #import <PhotosUI/PhotosUI.h>
 #import <LocalAuthentication/LocalAuthentication.h>
@@ -1187,6 +1188,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) BOOL moved;
 @property(nonatomic) BOOL menuShown;
 @property(nonatomic) NSInteger menuToken;
+@property(nonatomic) BOOL presentingHostMenu;
 @property(nonatomic, strong) UIButton *footer;
 @property(nonatomic, strong) UILongPressGestureRecognizer *longPress;
 @property(nonatomic, strong) NSIndexPath *pressIndexPath;
@@ -1240,6 +1242,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lastTabCheck;
 @property(nonatomic) BOOL loggedLayout;
 @property(nonatomic) BOOL onAppsTab;
+@property(nonatomic) BOOL appListDirty;
 @property(nonatomic) CFTimeInterval lastNativeTitleProbe;
 @property(nonatomic) CGRect cachedNativeTitleFrame;
 @property(nonatomic, strong) UIFont *cachedNativeTitleFont;
@@ -1936,6 +1939,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
 - (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; [self refresh]; }
 - (void)refresh {
+    self.appListDirty = NO;
     [self.failedIcons removeAllObjects];
     [self.iconQueue removeAllObjects];
     [self.pendingIcons removeAllObjects];
@@ -2866,7 +2870,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     CGPoint point = [gesture locationInView:self.collection];
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan: {
-            if (self.spacesPager.decelerating || self.spacesPager.dragging || self.spaceTransitioning || self.presentedViewController) return;
+            if (self.presentingHostMenu || self.spacesPager.decelerating || self.spacesPager.dragging || self.spaceTransitioning || self.presentedViewController) return;
             NSIndexPath *indexPath = [self.collection indexPathForItemAtPoint:point];
             NSArray *items = [self entriesForCollection:self.collection];
             if (!indexPath || indexPath.item >= (NSInteger)items.count) return;
@@ -2920,12 +2924,53 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             break;
     }
 }
+static char LGHostMenuEntryKey;
+- (UIContextMenuConfiguration *)collectionView:(UICollectionView *)collection contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
+    NSArray *entries = [self entriesForCollection:collection];
+    if (path.item >= entries.count || self.nativeMode || !self.onAppsTab || self.draggingCell || self.presentedViewController || (self.pressEntry && self.moved)) return nil;
+    LGEntry *entry = entries[path.item];
+    if (entry.hidden || entry.locked || !entry.bundleId.length) return nil;
+    NSUInteger matches = 0;
+    for (LGEntry *candidate in self.allEntriesByKey.allValues) if ([entry.bundleId caseInsensitiveCompare:candidate.bundleId ?: @""] == NSOrderedSame) matches++;
+    if (matches != 1) return nil;
+    UIContextMenuConfiguration *config = LCUHostMenu(self.view.superview, self.view, entry.bundleId, YES);
+    if (config) {
+        objc_setAssociatedObject(config, &LGHostMenuEntryKey, LGCustomizationKey(entry), OBJC_ASSOCIATION_COPY_NONATOMIC);
+        self.menuToken++;
+        self.menuShown = YES;
+    }
+    return config;
+}
+- (void)collectionView:(UICollectionView *)collection willDisplayContextMenuWithConfiguration:(UIContextMenuConfiguration *)config animator:(id<UIContextMenuInteractionAnimating>)animator {
+    NSString *key = objc_getAssociatedObject(config, &LGHostMenuEntryKey);
+    if (!key) return;
+    self.presentingHostMenu = YES;
+    self.menuToken++;
+    self.menuShown = YES;
+    __weak typeof(self) weakSelf = self;
+    UIAction *extra = [UIAction actionWithTitle:@"网格操作…" image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil handler:^(UIAction *action){
+        LGGridController *grid = weakSelf;
+        LGEntry *entry = grid.allEntriesByKey[key];
+        if (!entry || !grid.onAppsTab || grid.nativeMode || entry.locked || entry.hidden) return;
+        NSUInteger i = [[grid entriesForCollection:collection] indexOfObject:entry];
+        UICollectionViewCell *cell = i == NSNotFound ? nil : [collection cellForItemAtIndexPath:[NSIndexPath indexPathForItem:i inSection:0]];
+        [grid showActionsForEntry:entry cell:cell];
+    }];
+    LCUAppendMenu(collection.contextMenuInteraction, animator, extra);
+}
+- (void)collectionView:(UICollectionView *)collection willEndContextMenuInteractionWithConfiguration:(UIContextMenuConfiguration *)config animator:(id<UIContextMenuInteractionAnimating>)animator {
+    self.presentingHostMenu = NO;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return g == self.longPress && [other.view isDescendantOfView:self.spacesPager] && ![other isKindOfClass:UIPanGestureRecognizer.class];
+}
 - (void)showActionsForEntry:(LGEntry *)entry cell:(UICollectionViewCell *)cell {
     if (self.presentedViewController) return;
     LGInteractionFeedback(self.view);
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:entry.name message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     LCUAddGridUpdateAction(sheet, LGCustomizationKey(entry));
+    [sheet addAction:[UIAlertAction actionWithTitle:@"前往原生列表长按" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [weakSelf showNative]; }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"修改名称" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [weakSelf renameEntry:entry];
     }]];
@@ -3401,6 +3446,9 @@ static const void *LGOverlayKey = &LGOverlayKey;
 // 之后 LGIsAppListHost 一律拒绝，避免 detach → 重挂 → 再 detach 的死循环。
 static const void *LGRejectedKey = &LGRejectedKey;
 static NSHashTable<LGGridController *> *LGOverlays;
+void LCUGridAppsChanged(void) {
+    for (LGGridController *grid in LGOverlays.allObjects) grid.appListDirty = YES;
+}
 
 // Only the tab bar controller knows a tab change is happening. Polling it means the
 // grid comes back up to one tick late, which reads as a flash of the native list;
@@ -3680,6 +3728,7 @@ static void LGTick(void) {
                 if (grid.awaySince > 0 && CFAbsoluteTimeGetCurrent() - grid.awaySince > 0.4) [grid refresh];
                 grid.awaySince = 0;
             }
+            if (grid.appListDirty && grid.onAppsTab && !grid.nativeMode && !grid.draggingCell && !grid.presentingHostMenu && !grid.presentedViewController) [grid refresh];
             [grid lgSyncLayout];
         } else if (!grid.wasAway) {
             grid.wasAway = YES;

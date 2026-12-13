@@ -108,35 +108,8 @@
 
 static const CGFloat rowHeight=34;
 static char gridRowKey;
-static BOOL installRowLayout(void){
-    static BOOL ready;
-    if(ready)return YES;
-    Class cls=NSClassFromString(@"LGGridController");
-    SEL layout=NSSelectorFromString(@"lgLayoutContentWithWidth:height:top:safe:");
-    Method method=class_getInstanceMethod(cls,layout);
-    if(!method||method_getNumberOfArguments(method)!=6)return NO;
-    for(NSString *name in @[@"spacesPager",@"search",@"titleLabel",@"draggingCell",@"nativeMode"])
-        if(![cls instancesRespondToSelector:NSSelectorFromString(name)])return NO;
-    char type[128];
-    for(unsigned i=2;i<6;i++){
-        method_getArgumentType(method,i,type,sizeof(type));
-        if(strcmp(type,i==5?@encode(UIEdgeInsets):@encode(CGFloat)))return NO;
-    }
-    typedef void (*Layout)(id,SEL,CGFloat,CGFloat,CGFloat,UIEdgeInsets);
-    Layout original=(Layout)method_getImplementation(method);
-    IMP hook=imp_implementationWithBlock(^(UIViewController<LCUGridLayout> *grid,CGFloat w,CGFloat h,CGFloat top,UIEdgeInsets safe){
-        UIView *row=objc_getAssociatedObject(grid,&gridRowKey);
-        // Change the input once so the pager, page control and drag viewport stay aligned.
-        CGFloat space=row&&!grid.nativeMode?rowHeight:0;
-        original(grid,layout,w,h,top+space,safe);
-        if(!space)return;
-        grid.titleLabel.frame=CGRectOffset(grid.titleLabel.frame,0,-space);
-        grid.search.frame=CGRectOffset(grid.search.frame,0,-space);
-        row.frame=CGRectMake(0,CGRectGetMinY(grid.spacesPager.frame)-space,w,space);
-    });
-    class_replaceMethod(cls,layout,hook,method_getTypeEncoding(method));
-    ready=YES;
-    return YES;
+UIView *LCUGridUpdateRow(UIViewController *grid){
+    return objc_getAssociatedObject(grid,&gridRowKey);
 }
 
 static UIViewController<LCUGridLayout> *visibleGrid(UIView *v){
@@ -170,7 +143,7 @@ static UIScrollView *nativeList(UIView *v){
 @end
 @implementation LCURowHost
 -(void)sync:(UIWindow *)window label:(NSString *)label {
-    UIViewController<LCUGridLayout> *grid=label.length&&installRowLayout()?visibleGrid(window):nil;
+    UIViewController<LCUGridLayout> *grid=label.length?visibleGrid(window):nil;
     UIScrollView *list=label.length&&!grid?nativeList(window):nil;
     if(self.grid.draggingCell||grid.draggingCell)return;
     if(!grid&&!list&&!self.grid&&!self.list){[self.row removeFromSuperview];return;}

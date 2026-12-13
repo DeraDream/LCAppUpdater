@@ -1,8 +1,10 @@
 # LCAppUpdater
 
-LiveContainer 的宿主插件：从已配置的 HTTPS 源检查访客 App 更新，并管理全局 Tweaks 中独立 dylib 的更新、签名和回退。基础功能不依赖 LCGridLayout。目标平台为 **iOS 15+ 真机（arm64）**；macOS 只是构建环境。
+LiveContainer 的宿主插件：从已配置的 HTTPS 源检查访客 App 更新，并管理全局 Tweaks 中独立 dylib 的更新、签名和回退。自 v0.3.0 起内置 LCGridLayout v0.0.6 网格、多空间、排序、背景和原生列表切换；只需安装一个 `LCAppUpdater.dylib`。目标平台为 **iOS 15+ 真机（arm64）**；macOS 只是构建环境。
 
 ## 安装或升级
+
+**从双插件迁移到 v0.3.0：先备份旧版文件，在宿主原生模块管理中删除独立的 `LCGridLayout*.dylib`，保留网格偏好和 `Library/Application Support/LCGridLayout/`，再更新 LCAppUpdater。** 完成签名后完全退出宿主再打开。不支持两个网格同时加载；若需回退，先恢复旧版 LCAppUpdater 再恢复独立网格。
 
 1. 从 [最新正式版](https://github.com/DeraDream/LCAppUpdater/releases/latest) 下载 `LCAppUpdater.dylib`，或按下文自行构建。升级前保留一份可用的旧版文件。
 2. 在 LiveContainer 的「模块」（部分版本称「插件」）页导入到**全局 Tweaks 根目录**。升级时替换原文件，不要同时启用两份，也不要导入访客 App 的插件目录。
@@ -52,7 +54,11 @@ xcrun --sdk macosx clang -fobjc-arc -framework Foundation tests/module_list.m -o
 - 源页用方块展示源图标、名称、应用数和更新数量。搜索可匹配源名、应用名或 Bundle ID。点击方块打开应用列表，版本下方最多显示两行简介（优先使用源提供的副标题，其次为应用描述）；点击数字仅看更新，点应用行查看完整简介和版本记录。长按可刷新单源、复制地址或进入原生管理页面。右上角 ＋ 也会切回原生页面，完成添加或删除后切到 App 再返回即可恢复网格。
 - 源内安装和更新只使用所选源。确认后切到 App 页复核安装状态及下载地址，无法自动切换时需在 20 秒内手动切换。卸载复用 LCGridLayout 0.0.6 的确认流程，不直接删除文件。没有兼容的网格接口时，提示通过 App 页长按卸载。共享应用须先解除共享，受限或重复 ID 的应用禁用操作。
 - 仅支持四标签布局和 HTTPS 源。来源加载失败时显示重试，未提供下载链接的应用可查看详情。首次使用先检查源页是否正常显示、弹窗是否能关闭以及切换标签后能否恢复原页面。
-- 验证时先用测试应用。运行 `node tests/core.js` 和 `node --test tests/regression.js`，再在手机确认同版本显示卸载提示、低版本显示更新、未安装保留安装。检查取消安装不会继续队列，更新后数据可读，卸载后恢复安装。另测多源、多应用以及有无 LCGridLayout 两种环境。
+- 验证时先用测试应用。运行 `node tests/core.js` 和 `node --test tests/regression.js`，再在手机确认同版本显示卸载提示、低版本显示更新、未安装保留安装。检查取消安装不会继续队列，更新后数据可读，卸载后恢复安装。另测多源、多应用以及内置网格和原生列表两种模式。
+
+## 许可和对应源码
+
+合并版按 [GNU AGPL-3.0](LICENSE) 分发。网格基于 [Kan9e/LCGridLayout v0.0.6](https://github.com/Kan9e/LCGridLayout/tree/7d6d4efb406acb0f17cb103fd7fdb3017c0b024a)，保留[原作者及衍生维护者声明](vendor/LCGridLayout/NOTICE.md)。2026-12-13 起本库将网格编入同一动态库，并直接接入更新提示行和长按更新菜单。每版完整对应源码与构建脚本见本仓库相应 Git 标签。
 
 ## 上游接口
 

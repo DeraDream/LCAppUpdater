@@ -4,6 +4,7 @@
 #import "core.h"
 #import "PackageCleanup.h"
 #import "Badges.h"
+#import "GridBridge.h"
 #import "UpdatesUI.h"
 
 @protocol LCGroupPath
@@ -480,7 +481,7 @@ static UITabBar *findBar(UIView *v){
     if([item[@"action"] isEqual:@"remove"]){
         NSString *key=identities.firstObject;
         if([key hasPrefix:@"shared:"]){[self alert:@"共享应用请先在 App 页解除共享后再卸载。"];return;}
-        id<LCUGridRemoval> grid=installRowLayout()?(id)visibleGrid(window):nil;
+        id<LCUGridRemoval> grid=(id)visibleGrid(window);
         if(key&&[(id)grid respondsToSelector:@selector(allEntriesByKey)]&&[(id)grid respondsToSelector:@selector(confirmUninstallEntry:)]){
             id entry=grid.allEntriesByKey[key];
             if(entry&&[entry isKindOfClass:NSClassFromString(@"LGEntry")]){
@@ -525,53 +526,19 @@ static UITabBar *findBar(UIView *v){
     sourceGrid.frame=CGRectMake(0,0,host.view.bounds.size.width,bottom);
     if(sourceGrid.superview!=host.view)[host.view addSubview:sourceGrid];
 }
-// Scope the menu action to the synchronous presentation of the pressed grid cell.
--(void)installGridMenu {
-    static BOOL installed;
-    if(installed)return;
-    Class grid=NSClassFromString(@"LGGridController");
-    if(!grid)return;
-    SEL show=NSSelectorFromString(@"showActionsForEntry:cell:");
-    SEL present=NSSelectorFromString(@"presentAlert:retries:");
-    Method a=class_getInstanceMethod(grid,show), b=class_getInstanceMethod(grid,present);
-    if(!a||!b||method_getNumberOfArguments(a)!=4||method_getNumberOfArguments(b)!=4)return;
-    char type[32];
-    method_getArgumentType(b,3,type,sizeof(type));
-    if(strcmp(type,@encode(NSInteger)))return;
-    method_getArgumentType(a,3,type,sizeof(type));
-    if(type[0]!='@')return;
-    installed=YES;
-    void (*oldShow)(id,SEL,id,id)=(void (*)(id,SEL,id,id))method_getImplementation(a);
-    void (*oldPresent)(id,SEL,UIAlertController *,NSInteger)=(void (*)(id,SEL,UIAlertController *,NSInteger))method_getImplementation(b);
-    static char context;
-    IMP showHook=imp_implementationWithBlock(^(id owner,id entry,id cell){
-        NSString *key=[cell respondsToSelector:@selector(representedEntryKey)]?[(id<LCUGridItem>)cell representedEntryKey]:nil;
-        objc_setAssociatedObject(owner,&context,key,OBJC_ASSOCIATION_COPY_NONATOMIC);
-        @try { oldShow(owner,show,entry,cell); }
-        @finally { objc_setAssociatedObject(owner,&context,nil,OBJC_ASSOCIATION_ASSIGN); }
-    });
-    IMP presentHook=imp_implementationWithBlock(^(id owner,UIAlertController *sheet,NSInteger retries){
-        NSString *key=objc_getAssociatedObject(owner,&context);
-        if(key.length && sheet.preferredStyle==UIAlertControllerStyleActionSheet && !self->running && !self->queue.count){
-            JSValue *match=[self->js[@"menuUpdate"] callWithArguments:@[self->pending?:@[],self->gridKeys?:@{},key]];
-            NSDictionary *row=match.isObject?[match toDictionary]:nil;
-            if(row){
-                NSString *title=[NSString stringWithFormat:@"更新到 %@ · %@",row[@"version"],[NSURL URLWithString:row[@"url"]].host];
-                [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-                    if(self->running||self->queue.count)return;
-                    if(![self->pending containsObject:row]||![self->gridKeys[key] isEqual:row[@"id"]])return;
-                    self->queue=[NSMutableArray arrayWithObject:row];
-                    self->nextScan=0;
-                }]];
-            }
-        }
-        oldPresent(owner,present,sheet,retries);
-    });
-    class_replaceMethod(grid,present,presentHook,method_getTypeEncoding(b));
-    class_replaceMethod(grid,show,showHook,method_getTypeEncoding(a));
+-(void)addGridUpdateAction:(UIAlertController *)sheet key:(NSString *)key {
+    if(!key.length||running||queue.count)return;
+    JSValue *match=[js[@"menuUpdate"] callWithArguments:@[pending?:@[],gridKeys?:@{},key]];
+    NSDictionary *row=match.isObject?[match toDictionary]:nil;
+    if(!row)return;
+    NSString *title=[NSString stringWithFormat:@"更新到 %@ · %@",row[@"version"],[NSURL URLWithString:row[@"url"]].host];
+    [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        if(self->running||self->queue.count||![self->pending containsObject:row]||![self->gridKeys[key] isEqual:row[@"id"]])return;
+        self->queue=[NSMutableArray arrayWithObject:row];
+        self->nextScan=0;
+    }]];
 }
 -(void)tick:(NSTimer *)timer {
-    [self installGridMenu];
     for(UIView *badge in badges)[badge removeFromSuperview];
     [badges removeAllObjects];
     UIApplication *app=UIApplication.sharedApplication;
@@ -631,9 +598,12 @@ static UITabBar *findBar(UIView *v){
 }
 @end
 
+static LCUController *controller;
+void LCUAddGridUpdateAction(UIAlertController *sheet,NSString *entryKey){
+    [controller addGridUpdateAction:sheet key:entryKey];
+}
 __attribute__((constructor)) static void startUpdater(void){
     dispatch_async(dispatch_get_main_queue(),^{
-        static LCUController *controller;
         if(!controller&&NSClassFromString(@"LCAppInfo")&&NSClassFromString(@"LCSharedUtils"))controller=[LCUController new];
     });
 }
